@@ -4,7 +4,7 @@
  */
 
 import { apiClient } from "./api-client.js";
-import { store } from "./state-store.js";
+import { sameSceneArt, store } from "./state-store.js";
 
 export async function performPresenceAction(app, action, placeId = null, roomId = null, mood = null, extra = null) {
   const target = store.target;
@@ -269,7 +269,7 @@ export async function switchWorld(app, id, { preset = false } = {}) {
     }
     app.ui.toast("已切换至「" + world.name + "」。");
     const { hydratePhotoPins } = await import("./photo-pin-hydrator.js?v=1.3.0");
-    await Promise.all([app._hydrateSceneArt(true), app.hydrateWorldBackdrops(), hydratePhotoPins(apiClient, store)]);
+    await Promise.all([app._hydrateSceneArt(false), app.hydrateWorldBackdrops(), hydratePhotoPins(apiClient, store)]);
     return true;
   } catch (error) {
     if (target === store.target) app.ui.toast(error.message || "切换世界失败。", "risk");
@@ -280,5 +280,85 @@ export async function switchWorld(app, id, { preset = false } = {}) {
       select.disabled = store.target.scope !== "private";
       select.value = store.target.world_id || "";
     }
+  }
+}
+
+export async function refreshSceneSnapshot(app) {
+  const target = store.target;
+  const place_id = store.state.scene_snapshot?.place_id;
+  const artBefore = store.state.scene_art;
+  const token = app._sceneRead = {};
+  const active = () => app._sceneRead === token && store.target === target &&
+    store.state.activeView === "scene" && store.state.scene_snapshot?.place_id === place_id;
+  try {
+    const data = await apiClient.getScene({ ...target, place_id });
+    if (!active() || (data?.scene_snapshot?.place_id && data.scene_snapshot.place_id !== place_id)) return;
+    if (data?.scene_snapshot || data?.scene_art || data?.capabilities) {
+      const curArt = store.state.scene_art;
+      const keepFreshArt = Boolean(
+        data.scene_art !== undefined && !data.scene_art?.has_art && (
+          (curArt?.has_art && (!artBefore?.has_art || !sameSceneArt(artBefore, curArt, place_id, place_id))) ||
+          app._shouldKeepRecentSceneArt?.(data.scene_art, place_id, target, data.scene_snapshot?.room_id || "")
+        )
+      );
+      store.applyLivePatch(
+        {
+          ...(data.scene_snapshot ? { scene_snapshot: data.scene_snapshot } : {}),
+          ...(data.scene_art !== undefined ? { scene_art: keepFreshArt ? curArt : data.scene_art } : {}),
+          ...(data.capabilities ? { capabilities: data.capabilities } : {}),
+          ...(Array.isArray(data.art_jobs) ? { art_jobs: data.art_jobs } : {}),
+        },
+        "scene_refresh"
+      );
+      await app._hydrateSceneArt(false);
+    }
+    if (!active()) return null;
+    return data;
+  } catch (_) {
+    /* 保留当前快照 */
+    return null;
+  } finally {
+    if (active()) void app.refreshSceneMemories?.({ placeId: place_id, limit: 8 });
+  }
+}
+
+export async function selectMapLayerAction(app, layerMode) {
+  const raw = String(layerMode || "vector3d").trim().toLowerCase();
+  const clean =
+    raw === "3d_buildings"
+      ? "vector3d"
+      : ["vector3d", "satellite", "night", "classic", "sentinel2"].includes(raw)
+      ? raw
+      : "vector3d";
+  store.set({ activeView: "map", mapSubView: "world", mapLayerMode: clean }, "map_layer");
+  if (app.isTextRenderTier?.()) return;
+  const engine = app.mapEngine || (await app.ensureMapEngine());
+  requestAnimationFrame(() => engine?.resize?.());
+  await engine?.setMapLayerMode?.(clean);
+}
+
+export function focusPlaceByIdAction(app, placeId) {
+  const place = store.getPlaceById(placeId);
+  if (!place) return;
+  store.set({ activeView: "map", selectedPlaceId: place.place_id }, "focus_place");
+  if (app.isTextRenderTier?.()) return;
+  if (store.state.mapSubView === "custom") {
+    app.ensureCustomCanvas().then((c) => c.focusPlace(place)).catch((err) => app.handleLazyChunkError(err, "custom"));
+  } else if (Number.isFinite(place.lat) && Number.isFinite(place.lng)) {
+    app.mapEngine?.flyTo?.(place.lat, place.lng, 14.8);
+  }
+}
+
+export function locateRoleAction(app) {
+  const snap = store.state.scene_snapshot;
+  if (!snap) return;
+  if (store.state.activeView !== "map") store.set({ activeView: "map" }, "locate_role");
+  if (app.isTextRenderTier?.()) { app.textCompanionPanel?.syncState?.(store.state); return; }
+  if (store.state.mapSubView === "custom") {
+    const p = store.getPlaceById(snap.place_id);
+    if (p) app.ensureCustomCanvas().then((c) => c.focusPlace(p)).catch((err) => app.handleLazyChunkError(err, "custom"));
+    app.ui.toast(`已定位至 ${snap.role_name || "她"} 所在的「${snap.place_name || ""}」`);
+  } else if (Number.isFinite(snap.latitude) && Number.isFinite(snap.longitude)) {
+    app.mapEngine?.cinematicCompanionSwoop?.() || app.mapEngine?.flyTo?.(snap.latitude, snap.longitude, 14.8);
   }
 }

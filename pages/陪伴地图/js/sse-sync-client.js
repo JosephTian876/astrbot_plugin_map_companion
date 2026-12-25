@@ -405,17 +405,26 @@ export function routeSseEventToApp(app, store, msg) {
     }
     const reason = partial ? "presence_tick" : type === "presence_tick" ? "presence_updated" : type;
     store.applyLivePatch(payload, reason);
+    if (store.state.scene_art?.has_art && !store.state.resolvedSceneArtSrc) {
+      void app?._hydrateSceneArt?.(false);
+    }
     return;
   }
 
   if (type === "location_enriched") {
     if (store.state?.scope === "group") return;
     store.applyLivePatch(payload, "location_enriched");
+    if (store.state.scene_art?.has_art && !store.state.resolvedSceneArtSrc) {
+      void app?._hydrateSceneArt?.(false);
+    }
     return;
   }
 
   if (type === "routine_moved") {
     store.applyLivePatch(payload, type);
+    if (store.state.scene_art?.has_art && !store.state.resolvedSceneArtSrc) {
+      void app?._hydrateSceneArt?.(false);
+    }
     if (type === "routine_moved") {
       const msgText =
         payload.message ||
@@ -432,6 +441,9 @@ export function routeSseEventToApp(app, store, msg) {
   if (type === "mood_updated") {
     if (payload.scene_snapshot) {
       store.applyLivePatch(payload, "mood_updated");
+      if (store.state.scene_art?.has_art && !store.state.resolvedSceneArtSrc) {
+        void app?._hydrateSceneArt?.(false);
+      }
     } else if (store.state.scene_snapshot) {
       const prevLm = store.state.scene_snapshot.live_mood || {};
       const incomingManual =
@@ -567,6 +579,9 @@ export function routeSseEventToApp(app, store, msg) {
 
   if (type === "world_updated") {
     store.applyLivePatch(payload, "world_updated");
+    if (store.state.scene_art?.has_art && !store.state.resolvedSceneArtSrc) {
+      void app?._hydrateSceneArt?.(false);
+    }
     return;
   }
 
@@ -624,6 +639,9 @@ export function routeSseEventToApp(app, store, msg) {
   if (type === "sleep_state_changed") {
     if (payload.presence || payload.scene_snapshot) {
       store.applyLivePatch(payload, "sleep_state_changed");
+      if (store.state.scene_art?.has_art && !store.state.resolvedSceneArtSrc) {
+        void app?._hydrateSceneArt?.(false);
+      }
     }
     return;
   }

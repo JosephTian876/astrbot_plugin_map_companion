@@ -1655,7 +1655,13 @@ class SceneArtBackendsMixin:
             return "地图场景 · 定制重绘"
         return "地图场景 · 手动绘景"
 
-    def _load_scene_edit_base_bytes(self, cache_key: str, base_cache_key: str = "") -> tuple[bytes, str] | None:
+    def _load_scene_edit_base_bytes(
+        self,
+        cache_key: str,
+        base_cache_key: str = "",
+        *,
+        sig_parts: Mapping[str, str] | None = None,
+    ) -> tuple[bytes, str] | None:
         clean_base_key = str(base_cache_key or "").strip()
         if clean_base_key and _SAFE_KEY_RE.fullmatch(clean_base_key):
             loaded = self._read_image_by_key(self.scene_art_dir, clean_base_key)
@@ -1664,6 +1670,11 @@ class SceneArtBackendsMixin:
         loaded = self._read_image_by_key(self.scene_art_dir, cache_key)
         if loaded is not None:
             return loaded[0], cache_key
+        if sig_parts is not None:
+            resolved = self._resolve_scene_art_entry(sig_parts, allow_fallback=True)
+            if resolved is not None:
+                serving_key, fallback_loaded, _meta, _reason = resolved
+                return fallback_loaded[0], serving_key
         return None
 
     async def validate_scene_art_request(
@@ -1709,7 +1720,9 @@ class SceneArtBackendsMixin:
         sig_parts = _extract_scene_signature_parts(snap)
         cache_key = self._scene_file_key(sig_parts)
         caps = self.get_scene_art_capabilities(snap)
-        base_found = self._load_scene_edit_base_bytes(cache_key, base_cache_key=base_cache_key)
+        base_found = self._load_scene_edit_base_bytes(
+            cache_key, base_cache_key=base_cache_key, sig_parts=sig_parts
+        )
         if base_found is None:
             return {
                 "ok": False,

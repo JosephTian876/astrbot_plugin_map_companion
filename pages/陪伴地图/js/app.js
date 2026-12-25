@@ -62,30 +62,26 @@ class MapCompanionApp {
     attachRenderTierLifecycle(this, store, apiClient);
   }
 
-  _ensureLivingWindow() {
-    if (this.livingWindow) return Promise.resolve(this.livingWindow);
-    if (!this._livingWindowPromise) {
-      this._livingWindowPromise = import("./living-window-panel.js?v=1.3.0").then((m) => {
-        this.livingWindow = new m.LivingWindowController(this);
-        this.livingWindow.mount();
-        if (store.state?.world) this.livingWindow.render(store.state);
-        return this.livingWindow;
-      }).catch((err) => { this._livingWindowPromise = null; throw err; });
+  _loadAddon(field, pField, load) {
+    if (this[field]) return Promise.resolve(this[field]);
+    if (!this[pField]) {
+      this[pField] = load().then((inst) => (this[field] = inst)).catch((err) => { this[pField] = null; throw err; });
     }
-    return this._livingWindowPromise;
+    return this[pField];
+  }
+
+  _ensureLivingWindow() {
+    return this._loadAddon("livingWindow", "_livingWindowPromise", async () => {
+      const inst = new (await import("./living-window-panel.js?v=1.3.0")).LivingWindowController(this);
+      inst.mount(); if (store.state?.world) inst.render(store.state); return inst;
+    });
   }
 
   _ensureEcosystemBridge() {
-    if (this.ecosystemBridge) return Promise.resolve(this.ecosystemBridge);
-    if (!this._ecosystemBridgePromise) {
-      this._ecosystemBridgePromise = import("./ecosystem-bridge.js?v=1.3.0").then((m) => {
-        this.ecosystemBridge = new m.EcosystemBridgeController(this, { store, apiClient });
-        this.ecosystemBridge.mount();
-        if (store.state?.world) this.ecosystemBridge.syncState(store.state);
-        return this.ecosystemBridge;
-      }).catch((err) => { this._ecosystemBridgePromise = null; throw err; });
-    }
-    return this._ecosystemBridgePromise;
+    return this._loadAddon("ecosystemBridge", "_ecosystemBridgePromise", async () => {
+      const inst = new (await import("./ecosystem-bridge.js?v=1.3.0")).EcosystemBridgeController(this, { store, apiClient });
+      inst.mount(); if (store.state?.world) inst.syncState(store.state); return inst;
+    });
   }
 
   _shouldLoadMobileUx() {
@@ -96,15 +92,10 @@ class MapCompanionApp {
   }
 
   _ensureMobileUx() {
-    if (this.mobileUx) return Promise.resolve(this.mobileUx);
-    if (!this._mobileUxPromise) {
-      this._mobileUxPromise = import("./mobile-ux-controller.js?v=1.3.0").then((m) => {
-        this.mobileUx = new m.MobileUxController(this); this.mobileUx.mount();
-        if (store.state?.world) this.mobileUx.sync(store.state);
-        return this.mobileUx;
-      }).catch((err) => { this._mobileUxPromise = null; throw err; });
-    }
-    return this._mobileUxPromise;
+    return this._loadAddon("mobileUx", "_mobileUxPromise", async () => {
+      const inst = new (await import("./mobile-ux-controller.js?v=1.3.0")).MobileUxController(this);
+      inst.mount(); if (store.state?.world) inst.sync(store.state); return inst;
+    });
   }
 
   async boot() {
@@ -342,7 +333,14 @@ class MapCompanionApp {
     if ((!force && art.data_url && store.state.resolvedSceneArtSrc) || !lookupKey) return null;
     try {
       const res = await apiClient.getSceneArtData(lookupKey, { role_id: target.role_id, world_id: target.world_id });
-      if (res) return done({ ...art, ...res });
+      if (res?.data_url) {
+        return done({
+          ...art,
+          data_url: res.data_url,
+          mime_type: res.mime_type || art.mime_type,
+          etag: res.etag || art.etag,
+        });
+      }
     } catch (_) {}
     return null;
   }
@@ -394,10 +392,20 @@ class MapCompanionApp {
         }
         if (!revalidate && target.role_id && snap?.world?.role_id && target.role_id !== snap.world.role_id) return null;
         if (!snap?.world?.world_id || (!snap.scene_snapshot && !snap.presence)) throw new Error("返回的地图状态不完整。");
+        const sceneArtChanged =
+          Boolean(before.scene_art?.has_art) !== Boolean(store.state.scene_art?.has_art) ||
+          (Boolean(store.state.scene_art?.has_art) &&
+            !sameSceneArt(before.scene_art, store.state.scene_art, before.scene_snapshot?.place_id, store.state.scene_snapshot?.place_id));
         if (!revalidate && before !== store.state && (before.world_revision !== store.state.world_revision ||
             before.config?.settings_revision !== store.state.config?.settings_revision ||
             !sameAvatarVersion(before.avatar, store.state.avatar) || !sameAvatarVersion(before.user_avatar, store.state.user_avatar) ||
-            before.scene_snapshot?.snapshot_id !== store.state.scene_snapshot?.snapshot_id)) return null;
+            before.scene_snapshot?.snapshot_id !== store.state.scene_snapshot?.snapshot_id || sceneArtChanged)) return null;
+        if (this._shouldKeepRecentSceneArt(
+          snap.scene_art ?? snap.scene_snapshot?.scene_art,
+          snap.scene_snapshot?.place_id || snap.presence?.current_place_id || "",
+          { role_id: snap.world?.role_id || snap.scene_snapshot?.role_id || target.role_id, world_id: snap.world?.world_id || snap.scene_snapshot?.world_id || target.world_id },
+          snap.scene_snapshot?.room_id || ""
+        )) snap = { ...snap, scene_art: store.state.scene_art };
         if (read.full) {
           if (revalidate && !snap.client_scope) store.clearSession();
           if (!store.applyBootstrap(snap)) throw new Error("地图归属已变化，请重新载入。");
@@ -410,13 +418,19 @@ class MapCompanionApp {
           this.ensureCinemaControllers().then(() => {
             if (store.state.world === snap.world) this.hydrateV241OnBoot?.(snap);
           }).catch(() => {});
+        } else if (
+          Array.isArray(snap.art_jobs) &&
+          snap.art_jobs.length &&
+          (this.artJobTracker?.hasActiveSceneJob?.() || this.artJobTracker?.hasActiveBackdropJob?.())
+        ) {
+          this.artJobTracker.hydrateFromBootstrap(snap.art_jobs);
         }
         const media = [];
         if (moved || store.state.avatar?.etag !== prevEtag || !sameAvatarVersion(before.avatar, store.state.avatar)) media.push(this._hydrateAvatar(true));
         if (moved || store.state.brand_icon?.etag !== prevBrandEtag) media.push(this._hydrateBrandIcon(true));
         if (store.state.scope !== "group" && (moved || store.state.user_avatar?.etag !== prevUserAvEtag || !sameAvatarVersion(before.user_avatar, store.state.user_avatar))) media.push(this.userAvatar.refresh(true));
         if (moved || !sameSceneArt(before.scene_art, store.state.scene_art, before.scene_snapshot?.place_id, store.state.scene_snapshot?.place_id) ||
-            (store.state.scene_art?.has_art && !store.state.resolvedSceneArtSrc)) media.push(this._hydrateSceneArt(true));
+            (store.state.scene_art?.has_art && !store.state.resolvedSceneArtSrc)) media.push(this._hydrateSceneArt(false));
         if (read.full) media.push(this.hydrateWorldBackdrops(), hydratePhotoPins(apiClient, store));
         const refreshed = store.target;
         await Promise.all(media);
@@ -501,59 +515,35 @@ class MapCompanionApp {
     }
   }
 
+  _shouldKeepRecentSceneArt(incomingArt, placeId, target, roomId = "") {
+    const cur = store.state.scene_art, fin = this._lastFinalizedSceneArt;
+    const curRoom = store.state.scene_snapshot?.room_id || "";
+    return Boolean(
+      !incomingArt?.has_art && cur?.has_art && placeId && placeId === (store.state.scene_snapshot?.place_id || "") &&
+      (!roomId || !curRoom || roomId === curRoom) && fin && Date.now() - fin.at <= 15000 && fin.place_id === placeId &&
+      (!fin.role_id || !target?.role_id || fin.role_id === target.role_id) &&
+      (!fin.world_id || !target?.world_id || fin.world_id === target.world_id) &&
+      ((fin.art_key && fin.art_key === cur.art_key) || (fin.cache_key && fin.cache_key === cur.cache_key))
+    );
+  }
+
   async _refreshSceneSnapshot() {
-    const target = store.target;
-    const place_id = store.state.scene_snapshot?.place_id;
-    const token = this._sceneRead = {};
-    const active = () => this._sceneRead === token && store.target === target &&
-      store.state.activeView === "scene" && store.state.scene_snapshot?.place_id === place_id;
-    try {
-      const data = await apiClient.getScene({ ...target, place_id });
-      if (!active() || (data?.scene_snapshot?.place_id && data.scene_snapshot.place_id !== place_id)) return;
-      if (data?.scene_snapshot || data?.scene_art || data?.capabilities) {
-        store.applyLivePatch(
-          {
-            ...(data.scene_snapshot ? { scene_snapshot: data.scene_snapshot } : {}),
-            ...(data.scene_art !== undefined ? { scene_art: data.scene_art } : {}),
-            ...(data.capabilities ? { capabilities: data.capabilities } : {}),
-            ...(Array.isArray(data.art_jobs) ? { art_jobs: data.art_jobs } : {}),
-          },
-          "scene_refresh"
-        );
-        await this._hydrateSceneArt(true);
-      }
-      if (!active()) return;
-      if (data?.auto_scene_art?.job?.job_id) {
-        this.artJobTracker?.trackJob(data.auto_scene_art.job);
-      } else if (
-        data?.auto_scene_art === undefined &&
-        store.state.scope !== "group" &&
-        (store.state.config?.scene_auto_generate || store.state.config?.auto_generate_scene_art) &&
-        !store.state.resolvedSceneArtSrc &&
-        !store.state.sceneArtGenerating
-      ) {
-        this.generateSceneArt({ force: false, silentFail: true, auto: true });
-      }
-    } catch (_) {
-      /* 保留当前快照 */
-    } finally {
-      if (active()) void this.refreshSceneMemories?.({ placeId: place_id, limit: 8 });
+    const mod = await import("./app-actions.js?v=1.3.0");
+    const data = await mod.refreshSceneSnapshot(this);
+    if (!data) return;
+    if (data.auto_scene_art?.job?.job_id) {
+      this.artJobTracker?.trackJob(data.auto_scene_art.job);
+    } else if (
+      data.auto_scene_art === undefined && store.state.scope !== "group" &&
+      (store.state.config?.scene_auto_generate || store.state.config?.auto_generate_scene_art) &&
+      !store.state.scene_art?.has_art && !store.state.resolvedSceneArtSrc && !store.state.sceneArtGenerating
+    ) {
+      this.generateSceneArt({ force: false, silentFail: true, auto: true });
     }
   }
 
   async selectMapLayer(layerMode) {
-    const raw = String(layerMode || "vector3d").trim().toLowerCase();
-    const clean =
-      raw === "3d_buildings"
-        ? "vector3d"
-        : ["vector3d", "satellite", "night", "classic", "sentinel2"].includes(raw)
-        ? raw
-        : "vector3d";
-    store.set({ activeView: "map", mapSubView: "world", mapLayerMode: clean }, "map_layer");
-    if (this.isTextRenderTier?.()) return;
-    const engine = this.mapEngine || (await this.ensureMapEngine());
-    requestAnimationFrame(() => engine?.resize?.());
-    await engine?.setMapLayerMode?.(clean);
+    return (await import("./app-actions.js?v=1.3.0")).selectMapLayerAction(this, layerMode);
   }
 
   switchMapSubView(sub) {
@@ -568,34 +558,15 @@ class MapCompanionApp {
   }
 
   selectPlace(place) {
-    if (!place) return;
-    store.set({ selectedPlaceId: place.place_id }, "select_place");
+    if (place) store.set({ selectedPlaceId: place.place_id }, "select_place");
   }
 
   focusPlaceById(placeId) {
-    const place = store.getPlaceById(placeId);
-    if (!place) return;
-    store.set({ activeView: "map", selectedPlaceId: place.place_id }, "focus_place");
-    if (this.isTextRenderTier?.()) return;
-    if (store.state.mapSubView === "custom") {
-      this.ensureCustomCanvas().then((c) => c.focusPlace(place)).catch((err) => this.handleLazyChunkError(err, "custom"));
-    } else if (Number.isFinite(place.lat) && Number.isFinite(place.lng)) {
-      this.mapEngine?.flyTo?.(place.lat, place.lng, 14.8);
-    }
+    void import("./app-actions.js?v=1.3.0").then((m) => m.focusPlaceByIdAction(this, placeId));
   }
 
   locateRole() {
-    const snap = store.state.scene_snapshot;
-    if (!snap) return;
-    if (store.state.activeView !== "map") store.set({ activeView: "map" }, "locate_role");
-    if (this.isTextRenderTier?.()) { this.textCompanionPanel?.syncState?.(store.state); return; }
-    if (store.state.mapSubView === "custom") {
-      const p = store.getPlaceById(snap.place_id);
-      if (p) this.ensureCustomCanvas().then((c) => c.focusPlace(p)).catch((err) => this.handleLazyChunkError(err, "custom"));
-      this.ui.toast(`已定位至 ${snap.role_name || "她"} 所在的「${snap.place_name || ""}」`);
-    } else if (Number.isFinite(snap.latitude) && Number.isFinite(snap.longitude)) {
-      this.mapEngine?.cinematicCompanionSwoop?.() || this.mapEngine?.flyTo?.(snap.latitude, snap.longitude, 14.8);
-    }
+    void import("./app-actions.js?v=1.3.0").then((m) => m.locateRoleAction(this));
   }
 
   locateUser() {
@@ -605,8 +576,7 @@ class MapCompanionApp {
       this.ui.toast("尚未配置常驻城市或开启手机定位，请在「⚙️ 设置」选择你的城市。", "warn");
       return;
     }
-    const needSwitch = store.state.activeView !== "map" || store.state.mapSubView !== "world";
-    if (needSwitch) {
+    if (store.state.activeView !== "map" || store.state.mapSubView !== "world") {
       store.set({ activeView: "map", mapSubView: "world" }, "locate_user");
       this.mapEngine?.resize?.();
     }
@@ -616,7 +586,7 @@ class MapCompanionApp {
   openIndoorSpace(placeId, _opts = {}) {
     const place = placeId ? store.getPlaceById(placeId) : store.getCurrentPlace();
     const space = (placeId && store.getIndoorSpaceForPlace(placeId)) || (place && store.getIndoorSpaceForPlace(place.place_id)) || store.getActiveIndoorSpace();
-    if (!space) { this.ui.toast("该地点暂未配置室内空间", "warn"); return false; }
+    if (!space) { this.ui.toast(_opts.emptyMsg || "该地点暂未配置室内空间", "warn"); return false; }
     store.set({ activeView: "indoor", activeIndoorSpaceId: space.space_id, inspectedRoomId: null, selectedPlaceId: null }, "enter_indoor");
     Promise.all([this.ensureIndoorRenderer(), this.ensureIndoorStudio()]).then(([r, s]) => {
       r.render(store.state);
@@ -626,14 +596,7 @@ class MapCompanionApp {
     return true;
   }
   enterIndoorForPlace(place) {
-    const target = place || store.getCurrentPlace(), space = target ? store.getIndoorSpaceForPlace(target.place_id) : store.getActiveIndoorSpace();
-    if (!space) { this.ui.toast("该地点暂未配置室内空间，先回公寓或宅邸吧", "warn"); return; }
-    store.set({ activeView: "indoor", activeIndoorSpaceId: space.space_id, inspectedRoomId: null, selectedPlaceId: null }, "enter_indoor");
-    Promise.all([this.ensureIndoorRenderer(), this.ensureIndoorStudio()]).then(([r, s]) => {
-      r.render(store.state);
-      s.syncState(store.state, "enter_indoor", { renderFloorplan: false });
-      this.ecosystemBridge?.syncState?.(store.state);
-    }).catch((err) => this.handleLazyChunkError(err, "indoor"));
+    this.openIndoorSpace(place?.place_id, { emptyMsg: "该地点暂未配置室内空间，先回公寓或宅邸吧" });
   }
 
   exitIndoorView() {
@@ -760,94 +723,50 @@ class MapCompanionApp {
   // ==================== DOM 事件与快捷键绑定 ====================
 
   _bindEvents() {
-    // 核心三视图切换：3D 地图 / 此刻场景 / 室内空间
-    document.querySelectorAll(".mc-triad-btn[data-view]").forEach((btn) => {
-      btn.addEventListener("click", () => this.switchView(btn.getAttribute("data-view")));
-    });
-
-    // 地图图层模式切换：3D 建筑 / 卫星地球 / 实景夜景 / 矢量手绘 / 全球视角
-    document.getElementById("btn-layer-vector3d")?.addEventListener("click", () => this.selectMapLayer("vector3d"));
-    document.getElementById("btn-layer-satellite")?.addEventListener("click", () => this.selectMapLayer("satellite"));
-    document.getElementById("btn-layer-night")?.addEventListener("click", () => this.selectMapLayer("night"));
-    document.getElementById("btn-sub-custom")?.addEventListener("click", () => this.switchMapSubView("custom"));
-    document.getElementById("btn-globe-overview")?.addEventListener("click", () => {
+    const on = (id, fn) => document.getElementById(id)?.addEventListener("click", fn);
+    document.querySelectorAll(".mc-triad-btn[data-view]").forEach((btn) => btn.addEventListener("click", () => this.switchView(btn.getAttribute("data-view"))));
+    on("btn-layer-vector3d", () => this.selectMapLayer("vector3d"));
+    on("btn-layer-satellite", () => this.selectMapLayer("satellite"));
+    on("btn-layer-night", () => this.selectMapLayer("night"));
+    on("btn-sub-custom", () => this.switchMapSubView("custom"));
+    on("btn-globe-overview", () => {
       store.set({ activeView: "map", mapSubView: "world" }, "globe_overview");
-      requestAnimationFrame(() => {
-        this.mapEngine?.resize?.();
-        this.mapEngine?.flyToGlobe?.();
-      });
+      requestAnimationFrame(() => { this.mapEngine?.resize?.(); this.mapEngine?.flyToGlobe?.(); });
     });
-
-    // Google-Earth 风格交互控件簇（回正北方 / 缩放 / 3D 倾斜 / 旋转俯仰微调）
-    document.getElementById("btn-ge-compass")?.addEventListener("click", () => this.mapEngine?.resetNorth?.());
-    document.getElementById("btn-ge-zoom-in")?.addEventListener("click", () => this.mapEngine?.zoomIn?.());
-    document.getElementById("btn-ge-zoom-out")?.addEventListener("click", () => this.mapEngine?.zoomOut?.());
-    document.getElementById("btn-toggle-3d-tilt")?.addEventListener("click", () => this.mapEngine?.toggle3dTilt?.());
-    document.getElementById("btn-ge-rot-l")?.addEventListener("click", () => this.mapEngine?.nudgeBearing?.(-28));
-    document.getElementById("btn-ge-rot-r")?.addEventListener("click", () => this.mapEngine?.nudgeBearing?.(28));
-    document.getElementById("btn-ge-tilt-up")?.addEventListener("click", () => this.mapEngine?.nudgePitch?.(14));
-    document.getElementById("btn-ge-tilt-dn")?.addEventListener("click", () => this.mapEngine?.nudgePitch?.(-14));
-
-    // 侧栏核心操作
-    document.getElementById("btn-sidebar-join")?.addEventListener("click", () => this.performPresenceAction("join"));
-    document.getElementById("btn-sidebar-observe")?.addEventListener("click", () => this.performPresenceAction("observe"));
-    document.getElementById("btn-sidebar-indoor")?.addEventListener("click", () => this.enterIndoorForPlace());
-    document.getElementById("btn-arrive-now")?.addEventListener("click", () => this.arriveNow());
-
-    // 移动端 Bottom Sheet 快捷按钮
-    document.getElementById("sheet-btn-join")?.addEventListener("click", () => this.performPresenceAction("join"));
-    document.getElementById("sheet-btn-observe")?.addEventListener("click", () => this.performPresenceAction("observe"));
-    document.getElementById("sheet-btn-scene")?.addEventListener("click", () => this.switchView("scene"));
-
-    // 3 档通勤拟真度
-    document.querySelectorAll(".mc-realism-btn[data-realism]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const level = Number(btn.getAttribute("data-realism"));
-        this.updateSettingsPartial({ commute_realism_level: level });
-      });
-    });
-
-    // 昨 / 今 / 明 三日轨迹时间线
-    document.querySelectorAll(".mc-day-tab[data-day]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        store.set({ timelineDayOffset: Number(btn.getAttribute("data-day")) }, "timeline_day");
-      });
-    });
-
-    // 地图右下悬浮微控
-    document.getElementById("fab-locate")?.addEventListener("click", () => this.locateRole());
-    document.getElementById("fab-locate-user")?.addEventListener("click", () => this.locateUser());
-    document.getElementById("topbar-distance-pill")?.addEventListener("click", () => {
-      if (store.state.scope !== "group") this.locateUser();
-    });
-    document.getElementById("fab-trails")?.addEventListener("click", () => {
-      store.set({ showTrails: !store.state.showTrails }, "toggle_trails");
-    });
-    document.getElementById("fab-fog")?.addEventListener("click", () => this.toggleFogWithToast?.());
-    document.getElementById("fab-photos")?.addEventListener("click", () => this.photoWall?.toggle?.());
-    document.getElementById("fab-indoor")?.addEventListener("click", () => this.enterIndoorForPlace());
-    document.getElementById("btn-close-popover")?.addEventListener("click", () => {
-      store.set({ selectedPlaceId: null }, "close_popover");
-    });
-
-    // 世界与家装工坊开关（严格默认收起，首次打开时按需挂载 DOM 并加载工坊控制器）
+    on("btn-ge-compass", () => this.mapEngine?.resetNorth?.());
+    on("btn-ge-zoom-in", () => this.mapEngine?.zoomIn?.());
+    on("btn-ge-zoom-out", () => this.mapEngine?.zoomOut?.());
+    on("btn-toggle-3d-tilt", () => this.mapEngine?.toggle3dTilt?.());
+    on("btn-ge-rot-l", () => this.mapEngine?.nudgeBearing?.(-28));
+    on("btn-ge-rot-r", () => this.mapEngine?.nudgeBearing?.(28));
+    on("btn-ge-tilt-up", () => this.mapEngine?.nudgePitch?.(14));
+    on("btn-ge-tilt-dn", () => this.mapEngine?.nudgePitch?.(-14));
+    on("btn-sidebar-join", () => this.performPresenceAction("join"));
+    on("btn-sidebar-observe", () => this.performPresenceAction("observe"));
+    on("btn-sidebar-indoor", () => this.enterIndoorForPlace());
+    on("btn-arrive-now", () => this.arriveNow());
+    on("sheet-btn-join", () => this.performPresenceAction("join"));
+    on("sheet-btn-observe", () => this.performPresenceAction("observe"));
+    on("sheet-btn-scene", () => this.switchView("scene"));
+    document.querySelectorAll(".mc-realism-btn[data-realism]").forEach((btn) => btn.addEventListener("click", () => this.updateSettingsPartial({ commute_realism_level: Number(btn.getAttribute("data-realism")) })));
+    document.querySelectorAll(".mc-day-tab[data-day]").forEach((btn) => btn.addEventListener("click", () => store.set({ timelineDayOffset: Number(btn.getAttribute("data-day")) }, "timeline_day")));
+    on("fab-locate", () => this.locateRole());
+    on("fab-locate-user", () => this.locateUser());
+    on("topbar-distance-pill", () => { if (store.state.scope !== "group") this.locateUser(); });
+    on("fab-trails", () => store.set({ showTrails: !store.state.showTrails }, "toggle_trails"));
+    on("fab-fog", () => this.toggleFogWithToast?.());
+    on("fab-photos", () => this.photoWall?.toggle?.());
+    on("fab-indoor", () => this.enterIndoorForPlace());
+    on("btn-close-popover", () => store.set({ selectedPlaceId: null }, "close_popover"));
     const setWorkshop = (open) => {
       store.set({ workshopOpen: open }, "workshop_toggle");
-      if (open) {
-        this.ensureWorldStudio()
-          .then(() => this.worldStudioPage?.onStudioOpened?.())
-          .catch((err) => this.handleLazyChunkError(err, "workshop"));
-      }
+      if (open) this.ensureWorldStudio().then(() => this.worldStudioPage?.onStudioOpened?.()).catch((err) => this.handleLazyChunkError(err, "workshop"));
     };
-    document.getElementById("btn-open-workshop")?.addEventListener("click", () => setWorkshop(!store.state.workshopOpen));
-    document.getElementById("workshop-backdrop")?.addEventListener("click", () => setWorkshop(false));
-
-    document.getElementById("btn-exit-world-edit")?.addEventListener("click", () => {
-      store.set({ workshopEditMode: false }, "exit_edit");
-    });
-    document.getElementById("fab-drag-edit")?.addEventListener("click", () => {
-      const next = !store.state.workshopEditMode;
-      const sub = store.state.mapSubView === "custom" ? "custom" : "world";
+    on("btn-open-workshop", () => setWorkshop(!store.state.workshopOpen));
+    on("workshop-backdrop", () => setWorkshop(false));
+    on("btn-exit-world-edit", () => store.set({ workshopEditMode: false }, "exit_edit"));
+    on("fab-drag-edit", () => {
+      const next = !store.state.workshopEditMode, sub = store.state.mapSubView === "custom" ? "custom" : "world";
       store.set({ activeView: "map", mapSubView: sub, workshopEditMode: next, connectingFromPlaceId: null, workshopOpen: false }, "toggle_edit");
       if (next) this.ui.toast(sub === "custom" ? "已进入手绘地图拖拽编辑模式，拖动任意地标松手即保存" : "已开启真实地图拖拽编辑模式，拖动任意地标或居所松手即保存");
     });
@@ -866,12 +785,11 @@ class MapCompanionApp {
         if (child) { this.ui.closeModal(child.id); return; }
         this.ui.closeAllModals();
         this.indoorStudio?.closeOpenOverlays?.();
-        if (store.state.workshopOpen) store.set({ workshopOpen: false }, "esc");
-        if (store.state.selectedPlaceId) store.set({ selectedPlaceId: null }, "esc");
-        if (store.state.workshopEditMode) store.set({ workshopEditMode: false }, "esc");
-        if (store.state.connectingFromPlaceId) store.set({ connectingFromPlaceId: null }, "esc");
-        if (store.state.indoorCalibrateMode) store.set({ indoorCalibrateMode: false }, "esc");
-        if (store.state.vectorCalibrateMode) store.set({ vectorCalibrateMode: false }, "esc");
+        const escPatch = {};
+        for (const [k, v] of [["workshopOpen", false], ["selectedPlaceId", null], ["workshopEditMode", false], ["connectingFromPlaceId", null], ["indoorCalibrateMode", false], ["vectorCalibrateMode", false]]) {
+          if (store.state[k]) escPatch[k] = v;
+        }
+        if (Object.keys(escPatch).length) store.set(escPatch, "esc");
         return;
       }
       if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -895,28 +813,10 @@ class MapCompanionApp {
 
   async openStandalonePage() {
     const target = store.target;
-    const { computeReachableStandaloneUrl, openStandaloneFullscreen, showStandaloneAddress, canUseNativeFullscreen } =
-      await import("./standalone-fullscreen.js?v=1.3.0");
+    const port = Number(store.state.standalone_port ?? store.state.config?.standalone_port) || 18768;
+    const { openStandalonePageAction } = await import("./standalone-fullscreen.js?v=1.3.0");
     if (target !== store.target) return;
-    const url = computeReachableStandaloneUrl({
-      scope: target.scope,
-      standaloneEnabled: store.state.standalone_enabled !== false && (!apiClient.isDashboardHost || store.state.standalone_available === true),
-      tunnelUrl: store.state.tunnel?.public_url || "",
-      standalonePort: Number(store.state.standalone_port ?? store.state.config?.standalone_port) || 18768,
-      isDashboardHost: apiClient.isDashboardHost,
-    });
-    return openStandaloneFullscreen({
-      url, apiClient,
-      onTheaterFullscreen: () => {
-        if (target !== store.target || document.fullscreenElement || !canUseNativeFullscreen()) return;
-        document.documentElement.requestFullscreen().catch(() => {});
-      },
-      onShowPopover: address => {
-        if (target !== store.target) return;
-        showStandaloneAddress(address, target);
-      },
-      onToast: (message, type) => { if (target === store.target) this.ui.toast(message, type); },
-    });
+    return openStandalonePageAction(this, store, apiClient, port);
   }
 }
 

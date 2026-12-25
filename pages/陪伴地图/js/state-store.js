@@ -187,13 +187,22 @@ function mirrorHints(prefs) {
 
 export function sameSceneArt(prev, next, prevPlace = "", nextPlace = "") {
   if (!prev || !next || !prev.has_art || !next.has_art) return false;
-  if (!(prev.art_key || prev.cache_key) || !(next.art_key || next.cache_key)) return false;
-  if ((prev.art_key || next.art_key) && prev.art_key !== next.art_key) return false;
-  if ((prev.cache_key || next.cache_key) && prev.cache_key !== next.cache_key) return false;
-  if (!prev.etag || !next.etag || prev.etag !== next.etag) return false;
+  const pArt = String(prev.art_key || "").trim();
+  const nArt = String(next.art_key || "").trim();
+  const pCache = String(prev.cache_key || "").trim();
+  const nCache = String(next.cache_key || "").trim();
+  if (!(pArt || pCache) || !(nArt || nCache)) return false;
   const p0 = String(prev.place_id || prevPlace || "");
   const p1 = String(next.place_id || nextPlace || "");
-  return !(p0 && p1 && p0 !== p1);
+  if (p0 && p1 && p0 !== p1) return false;
+  const e0 = String(prev.etag || "").trim();
+  const e1 = String(next.etag || "").trim();
+  if (e0 && e1 && e0 !== e1) return false;
+  if (pArt && nArt) return pArt === nArt;
+  if (pCache && nCache && pCache === nCache) return true;
+  if (pArt && nCache && pArt === nCache) return true;
+  if (nArt && pCache && nArt === pCache) return true;
+  return false;
 }
 
 class StateStore {
@@ -558,9 +567,17 @@ class StateStore {
       return {};
     }
     const same = !scopeChanged && sameSceneArt(prev, artInfo, prevPlace, nextPlace);
+    const nextDataUrl = typeof artInfo.data_url === "string" && artInfo.data_url ? artInfo.data_url : "";
     const merged = same
-      ? { ...prev, ...artInfo, data_url: typeof artInfo.data_url === "string" ? artInfo.data_url : prev.data_url || "" }
-      : { ...artInfo, data_url: typeof artInfo.data_url === "string" ? artInfo.data_url : "" };
+      ? {
+          ...prev,
+          ...artInfo,
+          art_key: artInfo.art_key || prev.art_key || "",
+          cache_key: artInfo.cache_key || prev.cache_key || "",
+          etag: artInfo.etag || prev.etag || "",
+          data_url: nextDataUrl || prev.data_url || "",
+        }
+      : { ...artInfo, data_url: nextDataUrl };
     let resolvedSrc = "";
     if (merged.has_art) {
       if (merged.data_url) resolvedSrc = merged.data_url;

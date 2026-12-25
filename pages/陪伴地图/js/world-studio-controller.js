@@ -126,6 +126,7 @@ export function syncVectorBackdropBar(state) {
  */
 export async function hydrateWorldBackdrops(app, { commit = true } = {}) {
   const target = store.target;
+  const artParams = { role_id: target.role_id, world_id: target.world_id };
   const space = store.getActiveIndoorSpace();
   const vecMap = store.state.world?.vector_map || {};
   const patch = {};
@@ -135,7 +136,7 @@ export async function hydrateWorldBackdrops(app, { commit = true } = {}) {
       patch.resolvedIndoorBackdropSrc = space.backdrop_image_url;
     } else if (space.backdrop_cache_key) {
       try {
-        const res = await apiClient.getWorldArtData(space.backdrop_cache_key);
+        const res = await apiClient.getWorldArtData(space.backdrop_cache_key, artParams);
         if (res?.data_url) patch.resolvedIndoorBackdropSrc = res.data_url;
       } catch (_) {
         /* 保持矢量兜底 */
@@ -150,7 +151,7 @@ export async function hydrateWorldBackdrops(app, { commit = true } = {}) {
       patch.resolvedVectorBackdropSrc = vecMap.backdrop_image_url || store.state.world_map_image_url;
     } else if (vecMap.backdrop_cache_key) {
       try {
-        const res = await apiClient.getWorldArtData(vecMap.backdrop_cache_key);
+        const res = await apiClient.getWorldArtData(vecMap.backdrop_cache_key, artParams);
         if (res?.data_url) patch.resolvedVectorBackdropSrc = res.data_url;
       } catch (_) {
         try {

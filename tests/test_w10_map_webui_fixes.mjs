@@ -545,3 +545,408 @@ test("W10 [8]: Queued art-job toast is dismissed immediately inside _finalizeJob
     else globalThis.document = prevDoc;
   }
 });
+
+test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps scene art locked across _finalizeJob -> _refreshSceneSnapshot -> stale refreshState -> applyBootstrap -> SSE, & clears sceneArtGenerating immediately", async (t) => {
+  const { ArtJobTracker } = await importJs("art-job-tracker.js");
+  const { routeSseEventToApp } = await importJs("sse-sync-client.js");
+  const { refreshSceneSnapshot } = await importJs("app-actions.js");
+  const { sameSceneArt, store } = await importJs("state-store.js");
+  const { apiClient } = await importJs("api-client.js");
+
+  const FAKE_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+  const REAL_CACHE_KEY = "sc_kazusa_3e574f1055e3b3bd569f_e8cb9dc1201a1827";
+  const REAL_ART_KEY = "art_e1bb26e01ac3";
+  const REAL_ETAG = "3b2d8108881e5c35";
+
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    origin: "null",
+    location: { origin: "null", protocol: "about:", href: "about:srcdoc", search: "" },
+    AstrBotPluginView: {
+      apiGet: async () => ({ status: "ok", data: {} }),
+      apiPost: async () => ({ status: "ok", data: {} }),
+    },
+  };
+
+  try {
+    assert.equal(apiClient.isDashboardHost, true, "Simulated :6185 PluginViewFrame MUST report isDashboardHost=true");
+
+    // 0) sameSceneArt accepts key alias / cache_key drift for same art_key, while still rejecting distinct art_keys on shared cache_key
+    assert.equal(
+      sameSceneArt(
+        { has_art: true, art_key: REAL_ART_KEY, cache_key: REAL_ART_KEY, etag: REAL_ETAG, place_id: "vienna:apartment" },
+        { has_art: true, art_key: REAL_ART_KEY, cache_key: REAL_CACHE_KEY, etag: REAL_ETAG, place_id: "vienna:apartment" }
+      ),
+      true
+    );
+    assert.equal(
+      sameSceneArt(
+        { has_art: true, art_key: "art_A", cache_key: "sc_shared", etag: "same_etag", place_id: "p1" },
+        { has_art: true, art_key: "art_B", cache_key: "sc_shared", etag: "same_etag", place_id: "p1" }
+      ),
+      false,
+      "Distinct non-empty art_keys must NEVER be treated as sameSceneArt"
+    );
+
+    // 1) Initial boot on :6185 in scene view with no art yet
+    store.applyBootstrap({
+      world: { world_id: "w_vienna", role_id: "kazusa", mode: "real" },
+      places: [{ place_id: "vienna:apartment", name: "维也纳公寓" }],
+      scene_snapshot: {
+        snapshot_id: "snap_1",
+        place_id: "vienna:apartment",
+        room_id: "bedroom",
+        place_name: "维也纳公寓",
+        backdrop_url: "./api/scene/art/should_be_gated_on_6185",
+      },
+      scene_art: { has_art: false },
+      config: { scene_auto_generate: true, auto_generate_scene_art: true },
+    });
+    store.set({ activeView: "scene" }, "view_switch");
+
+    // Track every resolvedSceneArtSrc mutation after finalize to prove 0 flash-then-vanish frames!
+    let artFinalized = false;
+    const postFinalizeSrcHistory = [];
+    const unsub = store.subscribe((st, reason) => {
+      if (artFinalized) postFinalizeSrcHistory.push({ reason, len: (st.resolvedSceneArtSrc || "").length, ck: st.scene_art?.cache_key || "" });
+    });
+
+    // Mock backend: even if an older server echoed art_key inside res.cache_key, frontend MUST NOT poison store.state.scene_art.cache_key!
+    let getSceneArtDataCalls = 0;
+    t.mock.method(apiClient, "getSceneArtData", async (key, params) => {
+      getSceneArtDataCalls += 1;
+      assert.equal(params.role_id, "kazusa");
+      assert.equal(params.world_id, "w_vienna");
+      return {
+        cache_key: key, // deliberately hostile legacy echo of art_key!
+        art_key: REAL_ART_KEY,
+        etag: REAL_ETAG,
+        mime_type: "image/png",
+        data_url: FAKE_DATA_URL,
+      };
+    });
+
+    // Deferred _refreshSceneSnapshot gate so we can assert sceneArtGenerating became false BEFORE _finalizeJob finishes!
+    let releaseSceneGet;
+    let sceneGetCalls = 0;
+    t.mock.method(apiClient, "getScene", () => {
+      sceneGetCalls += 1;
+      return new Promise((resolve) => {
+        releaseSceneGet = () =>
+          resolve({
+            scene_snapshot: { snapshot_id: "snap_1", place_id: "vienna:apartment", room_id: "bedroom", place_name: "维也纳公寓" },
+            scene_art: {
+              has_art: true,
+              art_key: REAL_ART_KEY,
+              cache_key: REAL_CACHE_KEY,
+              etag: REAL_ETAG,
+              image_url: `./api/scene/art/${REAL_CACHE_KEY}?v=${REAL_ETAG}`,
+              // Deliberately NO data_url (real /api/scene payload on :6185!)
+            },
+          });
+      });
+    });
+
+    let autoGenCount = 0;
+    let hydrateCalls = 0;
+    const app = {
+      ui: { toast() {}, dismissToast() {} },
+      travelAlbum: { loadEntries() {} },
+      _mergePhotoPins() {},
+      _adoptSnapshot() {},
+      _showSyncStatus() {},
+      _hydrateAvatar: async () => null,
+      _hydrateBrandIcon: async () => null,
+      hydrateWorldBackdrops: async () => ({}),
+      userAvatar: { refresh: async () => null },
+      generateSceneArt: async () => { autoGenCount += 1; return true; },
+      _shouldKeepRecentSceneArt(incomingArt, placeId, target, roomId = "") {
+        const cur = store.state.scene_art, fin = this._lastFinalizedSceneArt;
+        const curRoom = store.state.scene_snapshot?.room_id || "";
+        return Boolean(
+          !incomingArt?.has_art && cur?.has_art && placeId && placeId === (store.state.scene_snapshot?.place_id || "") &&
+          (!roomId || !curRoom || roomId === curRoom) && fin && Date.now() - fin.at <= 15000 && fin.place_id === placeId &&
+          (!fin.role_id || !target?.role_id || fin.role_id === target.role_id) &&
+          (!fin.world_id || !target?.world_id || fin.world_id === target.world_id) &&
+          ((fin.art_key && fin.art_key === cur.art_key) || (fin.cache_key && fin.cache_key === cur.cache_key))
+        );
+      },
+      async _hydrateSceneArt(force = false) {
+        hydrateCalls += 1;
+        const art = store.state.scene_art;
+        if (!art || !art.has_art) return null;
+        const lookupKey = art.art_key || art.cache_key;
+        if ((!force && art.data_url && store.state.resolvedSceneArtSrc) || !lookupKey) return null;
+        const res = await apiClient.getSceneArtData(lookupKey, { role_id: store.target.role_id, world_id: store.target.world_id });
+        if (res?.data_url) {
+          store.applySceneArt(
+            { ...art, data_url: res.data_url, mime_type: res.mime_type || art.mime_type, etag: res.etag || art.etag },
+            { isDashboardHost: apiClient.isDashboardHost }
+          );
+        }
+        return null;
+      },
+      async _refreshSceneSnapshot() {
+        const data = await refreshSceneSnapshot(this);
+        if (!data) return;
+        if (data.auto_scene_art?.job?.job_id) this.artJobTracker?.trackJob(data.auto_scene_art.job);
+        else if (
+          data.auto_scene_art === undefined && store.state.scope !== "group" &&
+          (store.state.config?.scene_auto_generate || store.state.config?.auto_generate_scene_art) &&
+          !store.state.scene_art?.has_art && !store.state.resolvedSceneArtSrc && !store.state.sceneArtGenerating
+        ) {
+          this.generateSceneArt({ force: false, silentFail: true, auto: true });
+        }
+      },
+      refreshStateCount: 0,
+      async refreshState() {
+        this.refreshStateCount += 1;
+        // Apply realistic :6185 /api/bootstrap with real cache_key and NO data_url!
+        store.applyBootstrap({
+          world: { world_id: "w_vienna", role_id: "kazusa", mode: "real" },
+          places: [{ place_id: "vienna:apartment", name: "维也纳公寓" }],
+          scene_snapshot: { snapshot_id: "snap_1", place_id: "vienna:apartment", room_id: "bedroom", place_name: "维也纳公寓" },
+          scene_art: {
+            has_art: true,
+            art_key: REAL_ART_KEY,
+            cache_key: REAL_CACHE_KEY,
+            etag: REAL_ETAG,
+            image_url: `./api/scene/art/${REAL_CACHE_KEY}?v=${REAL_ETAG}`,
+          },
+        });
+        return store.state;
+      },
+    };
+
+    const tracker = new ArtJobTracker(app);
+    app.artJobTracker = tracker;
+
+    // 2) Job is running -> sceneArtGenerating === true
+    tracker.trackJob({ job_id: "job_live_1", kind: "scene_art", status: "running", role_id: "kazusa", world_id: "w_vienna", place_id: "vienna:apartment" });
+    assert.equal(store.state.sceneArtGenerating, true);
+
+    // Mock queryJob returning completed WITHOUT inline data_url (forces _finalizeJob -> getSceneArtData path!)
+    t.mock.method(apiClient, "getArtJob", async () => ({
+      job: {
+        job_id: "job_live_1",
+        kind: "scene_art",
+        status: "completed",
+        role_id: "kazusa",
+        world_id: "w_vienna",
+        place_id: "vienna:apartment",
+        result: {
+          scene_art: {
+            has_art: true,
+            art_key: REAL_ART_KEY,
+            cache_key: REAL_CACHE_KEY,
+            etag: REAL_ETAG,
+            image_url: `./api/scene/art/${REAL_CACHE_KEY}?v=${REAL_ETAG}`,
+          },
+        },
+      },
+    }));
+
+    // 3) Start queryJob -> RC4: sceneArtGenerating MUST turn false IMMEDIATELY before _finalizeJob finishes _refreshSceneSnapshot!
+    const qProm = tracker.queryJob("job_live_1");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(store.state.sceneArtGenerating, false, "RC4: sceneArtGenerating MUST clear immediately when job completes, BEFORE _refreshSceneSnapshot resolves");
+    assert.equal(store.state.scene_art?.cache_key, REAL_CACHE_KEY, "RC1: cache_key MUST NEVER be overwritten by art_key");
+    assert.equal(store.state.scene_art?.art_key, REAL_ART_KEY);
+    assert.equal(store.state.resolvedSceneArtSrc, FAKE_DATA_URL);
+    artFinalized = true;
+
+    // Release _refreshSceneSnapshot (returns real cache_key WITHOUT data_url)
+    assert.equal(sceneGetCalls, 1);
+    releaseSceneGet();
+    await qProm;
+
+    assert.equal(store.state.resolvedSceneArtSrc, FAKE_DATA_URL, "RC1: _refreshSceneSnapshot MUST keep resolvedSceneArtSrc intact");
+    assert.equal(store.state.scene_art?.cache_key, REAL_CACHE_KEY, "RC1: canonical cache_key preserved");
+    assert.equal(getSceneArtDataCalls, 1, "RC1: _hydrateSceneArt(false) must NOT redundantly re-fetch already-loaded data_url");
+    assert.equal(autoGenCount, 0, "RC4: must NOT auto-retrigger scene art generation");
+
+    // 4) RC2: Stale /api/scene returning has_art=false right after finalize MUST preserve fresh scene_art!
+    t.mock.method(apiClient, "getScene", async () => ({
+      scene_snapshot: { snapshot_id: "snap_1", place_id: "vienna:apartment", room_id: "bedroom", place_name: "维也纳公寓" },
+      scene_art: { has_art: false },
+    }));
+    await app._refreshSceneSnapshot();
+    assert.equal(store.state.scene_art?.has_art, true, "RC2: stale getScene({has_art:false}) must NOT wipe freshly finalized art");
+    assert.equal(store.state.resolvedSceneArtSrc, FAKE_DATA_URL);
+
+    // 5) SSE photo_pinned (stripped -> triggers refreshState -> applyBootstrap without data_url) + user_device_update + scene_update!
+    routeSseEventToApp(app, store, {
+      type: "photo_pinned",
+      data: { pin_id: "pin_44", role_id: "kazusa", world_id: "w_vienna", action: "photo_pinned" },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(app.refreshStateCount >= 1);
+    assert.equal(store.state.resolvedSceneArtSrc, FAKE_DATA_URL, "RC1: applyBootstrap after photo_pinned MUST preserve resolvedSceneArtSrc");
+
+    routeSseEventToApp(app, store, {
+      type: "user_device_update",
+      data: { role_id: "kazusa", world_id: "w_vienna", sync_required: true },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(store.state.resolvedSceneArtSrc, FAKE_DATA_URL, "RC1: user_device_update bootstrap MUST preserve resolvedSceneArtSrc");
+
+    routeSseEventToApp(app, store, {
+      type: "scene_update",
+      data: {
+        role_id: "kazusa",
+        world_id: "w_vienna",
+        scene_snapshot: { snapshot_id: "snap_2", place_id: "vienna:apartment", room_id: "bedroom", place_name: "维也纳公寓" },
+        scene_art: {
+          has_art: true,
+          art_key: REAL_ART_KEY,
+          cache_key: REAL_CACHE_KEY,
+          etag: REAL_ETAG,
+          image_url: `./api/scene/art/${REAL_CACHE_KEY}?v=${REAL_ETAG}`,
+        },
+      },
+    });
+    assert.equal(store.state.resolvedSceneArtSrc, FAKE_DATA_URL, "RC1: SSE scene_update MUST preserve resolvedSceneArtSrc");
+
+    // 6) SSE scene_update with a BRAND NEW art_key (no data_url) MUST trigger _hydrateSceneArt(false) on :6185!
+    const beforeHydrate = hydrateCalls;
+    routeSseEventToApp(app, store, {
+      type: "scene_update",
+      data: {
+        role_id: "kazusa",
+        world_id: "w_vienna",
+        scene_snapshot: { snapshot_id: "snap_3", place_id: "vienna:apartment", room_id: "bedroom", place_name: "维也纳公寓" },
+        scene_art: {
+          has_art: true,
+          art_key: "art_brand_new_2",
+          cache_key: "sc_brand_new_2",
+          etag: "etag_brand_new_2",
+          image_url: "./api/scene/art/sc_brand_new_2?v=etag_brand_new_2",
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(hydrateCalls > beforeHydrate, "RC1: SSE scene_update with new unhydrated art MUST invoke _hydrateSceneArt(false)");
+    assert.equal(store.state.resolvedSceneArtSrc, FAKE_DATA_URL);
+    assert.equal(store.state.scene_art?.cache_key, "sc_brand_new_2", "RC1: new art canonical cache_key preserved");
+
+    // 7) RC4: hydrateFromBootstrap deletes settled/failed jobs from _activeJobs & flips sceneArtGenerating -> false!
+    tracker.trackJob({ job_id: "job_stale_fail", kind: "scene_art", status: "running", role_id: "kazusa", world_id: "w_vienna" });
+    assert.equal(store.state.sceneArtGenerating, true);
+    tracker.hydrateFromBootstrap([{ job_id: "job_stale_fail", kind: "scene_art", status: "failed", role_id: "kazusa", world_id: "w_vienna" }]);
+    assert.equal(tracker._activeJobs.has("job_stale_fail"), false);
+    assert.equal(store.state.sceneArtGenerating, false);
+
+    // Assert zero drops to "" for the original artwork across every single post-finalize refresh/bootstrap/SSE event!
+    const wipedEvents = postFinalizeSrcHistory.filter((e) => e.reason !== "scene_update" && e.len === 0);
+    assert.deepEqual(wipedEvents, [], `resolvedSceneArtSrc must NEVER vanish on refresh/bootstrap/SSE: ${JSON.stringify(wipedEvents)}`);
+
+    unsub();
+    tracker.destroy();
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});
+
+test("W10 [10] Sibling Sweep: Scene Drawer photos use resolvePhotoSrc, :6185 gates relative backdrop_url, and getWorldArtData/getPhotoPinData forward role_id/world_id", async (t) => {
+  const { VnSceneStage } = await importJs("vn-scene-stage.js");
+  const { SceneArtGallery } = await importJs("scene-art-gallery.js");
+  const { hydrateWorldBackdrops } = await importJs("world-studio-controller.js");
+  const { apiClient } = await importJs("api-client.js");
+  const { store } = await importJs("state-store.js");
+
+  const bridgeCalls = [];
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    origin: "null",
+    location: { origin: "null", protocol: "about:", href: "about:srcdoc", search: "" },
+    AstrBotPluginView: {
+      apiGet: async (endpoint, params) => {
+        bridgeCalls.push({ endpoint, params });
+        return { status: "ok", data: { data_url: "data:image/png;base64,WORLD_OK" } };
+      },
+      apiPost: async () => ({ status: "ok", data: {} }),
+    },
+  };
+
+  try {
+    // Sibling 1 & 2: VnSceneStage on :6185 blocks raw relative backdrop_url and unhydrated relative photo thumb_ref
+    const stageEl = createFakeEl("scene-stage");
+    const backdropEl = createFakeEl("scene-backdrop");
+    const drawerEl = createFakeEl("scene-drawer");
+    drawerEl.querySelectorAll = () => [];
+    const drawerBody = createFakeEl("scene-drawer-body");
+    drawerBody.querySelectorAll = () => [];
+    const stage = Object.create(VnSceneStage.prototype);
+    stage.dom = { stage: stageEl, backdrop: backdropEl, drawer: drawerEl, drawerBody };
+    stage.callbacks = {};
+
+    const dashState = {
+      scope: "private",
+      activeView: "scene",
+      sceneDrawerOpen: true,
+      sceneDrawerTab: "photos",
+      world: { world_id: "w_sib", role_id: "r_sib", mode: "real" },
+      scene_snapshot: {
+        place_id: "p_sib",
+        place_name: "琴房",
+        solar_phase: "morning",
+        indoor_or_outdoor: "indoor",
+        backdrop_url: "./api/scene/art/relative_must_not_404",
+      },
+      scene_art: { has_art: true },
+      resolvedSceneArtSrc: "",
+      photo_pins: [
+        { pin_id: "pin_unhydrated", place_id: "p_sib", thumb_ref: "./api/photos/image/ph_unhydrated", caption: "未水合照片" },
+        { pin_id: "pin_hydrated", place_id: "p_sib", thumb_ref: "./api/photos/image/ph_ok", data_url: "data:image/png;base64,PIN_OK", caption: "已水合照片" },
+      ],
+    };
+    store.applyBootstrap({
+      world: dashState.world,
+      places: [{ place_id: "p_sib", name: "琴房" }],
+      indoor_spaces: [{ space_id: "sp_sib", name: "公寓", backdrop_mode: "ai_art", backdrop_cache_key: "ma_in_1", rooms: [] }],
+      scene_snapshot: dashState.scene_snapshot,
+      scene_art: dashState.scene_art,
+      photo_pins: dashState.photo_pins,
+    });
+
+    stage._renderSceneStage(dashState);
+    assert.equal(stageEl.classList.contains("has-scene-art"), false, "Sibling 2: :6185 must NOT treat relative ./api/ backdrop_url as rendered art");
+    assert.equal(backdropEl.innerHTML.includes("./api/scene/art/relative_must_not_404"), false);
+
+    stage._renderSceneDrawer(dashState);
+    assert.equal(drawerBody.innerHTML.includes("./api/photos/image/ph_unhydrated"), false, "Sibling 1: Scene Drawer 照片 tab must NOT emit raw relative ./api/photos/image/ on :6185");
+    assert.equal(drawerBody.innerHTML.includes("data:image/png;base64,PIN_OK"), true, "Sibling 1: hydrated photo pin must render cleanly");
+
+    // Sibling 2 (SceneArtGallery): openFullscreenLightbox & togglePureArt ignore raw relative backdrop_url on :6185
+    const gallery = new SceneArtGallery({ ui: { toast() {} } });
+    gallery.togglePureArt();
+    assert.equal(gallery.pureArtMode, false, "Sibling 2: SceneArtGallery must ignore relative backdrop_url on :6185");
+
+    // Sibling 3: getWorldArtData & getPhotoPinData forward { role_id, world_id }, and hydrateWorldBackdrops passes them
+    bridgeCalls.length = 0;
+    await apiClient.getPhotoPinData("ph_key_1", { role_id: "r_sib", world_id: "w_sib" });
+    await apiClient.getWorldArtData("ma_key_1", { role_id: "r_sib", world_id: "w_sib" });
+    assert.deepEqual(bridgeCalls[0], { endpoint: "page/photos/data/ph_key_1", params: { role_id: "r_sib", world_id: "w_sib" } });
+    assert.deepEqual(bridgeCalls[1], { endpoint: "page/world/art-data/ma_key_1", params: { role_id: "r_sib", world_id: "w_sib" } });
+
+    bridgeCalls.length = 0;
+    store.set({
+      world: {
+        world_id: "w_sib",
+        role_id: "r_sib",
+        mode: "real",
+        vector_map: { backdrop_mode: "ai_art", backdrop_cache_key: "ma_vec_1" },
+      },
+    }, "test_vec");
+    const patch = await hydrateWorldBackdrops({}, { commit: false });
+    assert.equal(patch.resolvedIndoorBackdropSrc, "data:image/png;base64,WORLD_OK");
+    assert.equal(patch.resolvedVectorBackdropSrc, "data:image/png;base64,WORLD_OK");
+    assert.equal(bridgeCalls.length, 2);
+    assert.deepEqual(bridgeCalls[0].params, { role_id: "r_sib", world_id: "w_sib" });
+    assert.deepEqual(bridgeCalls[1].params, { role_id: "r_sib", world_id: "w_sib" });
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});

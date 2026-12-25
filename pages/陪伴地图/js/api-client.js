@@ -783,8 +783,8 @@ class MapCompanionApiClient {
     return this.post("world/backdrop/revert", payload);
   }
 
-  getWorldArtData(artKey) {
-    return this.get(`world/art-data/${encodeURIComponent(artKey)}`);
+  getWorldArtData(artKey, params = {}) {
+    return this.get(`world/art-data/${encodeURIComponent(artKey)}`, params);
   }
 
   updateWorldAnchors(payload = {}) {
@@ -872,8 +872,8 @@ class MapCompanionApiClient {
     return this.post("photos/sync-companion", payload);
   }
 
-  getPhotoPinData(photoKey) {
-    return this.get(`photos/data/${encodeURIComponent(photoKey)}`);
+  getPhotoPinData(photoKey, params = {}) {
+    return this.get(`photos/data/${encodeURIComponent(photoKey)}`, params);
   }
 
   pinPhoto(payload = {}) {

@@ -233,6 +233,7 @@ class SceneArtProvidersMixin:
         base = _scene_cache_key(
             parts["role_id"], parts["place_id"], parts["solar_phase"], parts["weather_code"],
             room_id=parts["room_id"], mood_label=parts["mood_label"], transit_bucket=parts["transit_bucket"],
+            indoor_or_outdoor=parts.get("indoor_or_outdoor", ""),
         )
         owner = self.service.private_owner(parts["role_id"])
         tag = hashlib.sha256(f'{owner}|{parts["world_id"]}'.encode()).hexdigest()[:16]
@@ -1303,11 +1304,7 @@ class SceneArtProvidersMixin:
         has_base_art: bool | None = None
         if snapshot is not None:
             sig_parts = _extract_scene_signature_parts(snapshot)
-            ck = self._scene_file_key(sig_parts)
-            has_base_art = bool(
-                self.service.storage.authorize_media_file("scene", ck)
-                and self._find_image_by_key(self.scene_art_dir, ck)
-            )
+            has_base_art = self._resolve_scene_art_entry(sig_parts, allow_fallback=True) is not None
 
         if not providers:
             edit_reason = "当前未检测到已启用的生图后端，请先配置陪伴生图或自定义生图接口。"
@@ -1339,17 +1336,134 @@ class SceneArtProvidersMixin:
         caps = self.get_studio_capabilities(role_id=role_id)
         return bool(caps["available"]), str(caps["default_label"])
 
+    def _read_scene_meta(self, key: str) -> dict[str, Any]:
+        if not _SAFE_KEY_RE.fullmatch(str(key or "")):
+            return {}
+        try:
+            meta_path = self._safe_file(self.scene_art_dir, f"{key}.meta.json")
+            if meta_path.is_file():
+                doc = json.loads(meta_path.read_text(encoding="utf-8"))
+                return doc if isinstance(doc, dict) else {}
+        except Exception:
+            pass
+        return {}
+
+    def _resolve_scene_art_entry(
+        self,
+        sig_parts: Mapping[str, str],
+        *,
+        allow_fallback: bool = True,
+    ) -> tuple[str, tuple[bytes, str, str], dict[str, Any], str] | None:
+        """Resolve exact scene art or fall back cleanly to newest valid room/place art."""
+        role_id = str(sig_parts.get("role_id") or "").strip()
+        world_id = str(sig_parts.get("world_id") or "").strip()
+        place_id = str(sig_parts.get("place_id") or "").strip()
+        room_id = str(sig_parts.get("room_id") or "").strip()
+        transit_bucket = str(sig_parts.get("transit_bucket") or "").strip()
+        cache_key = self._scene_file_key(sig_parts)
+
+        loaded = self._read_image_by_key(self.scene_art_dir, cache_key, role_id=role_id, world_id=world_id)
+        if loaded is not None:
+            return cache_key, loaded, self._read_scene_meta(cache_key), "exact"
+
+        if not allow_fallback or not place_id or not role_id or not world_id:
+            return None
+
+        # Collect authorized scene art keys for (role_id, world_id), plus recent travel_album keys for legacy healing
+        seen_keys: set[str] = {cache_key}
+        candidate_keys: list[str] = []
+        list_keys = getattr(self.service.storage, "list_authorized_media_keys", None)
+        if callable(list_keys):
+            for k in list_keys("scene", role_id=role_id, world_id=world_id, limit=200):
+                if k and k not in seen_keys:
+                    seen_keys.add(k)
+                    candidate_keys.append(k)
+        try:
+            album_entries, _ = self.service.storage.list_travel_album(
+                world_id=world_id, place_id=place_id, role_id=role_id, limit=24
+            )
+            for entry in album_entries:
+                for cand in (str(entry.get("art_key") or "").strip(), str(entry.get("cache_key") or "").strip()):
+                    if cand and cand not in seen_keys:
+                        seen_keys.add(cand)
+                        candidate_keys.append(cand)
+        except Exception:
+            pass
+
+        room_matches: list[tuple[tuple[str, int, int], str, dict[str, Any]]] = []
+        place_matches: list[tuple[tuple[str, int, int], str, dict[str, Any]]] = []
+        transit_prefix = ""
+        if transit_bucket:
+            tb_parts = transit_bucket.split(":", 3)
+            if len(tb_parts) >= 4:
+                transit_prefix = f"{tb_parts[0]}:{tb_parts[1]}:"
+                transit_dest = tb_parts[3]
+            else:
+                transit_dest = ""
+        else:
+            transit_dest = ""
+
+        for key in candidate_keys:
+            found = self._find_image_by_key(self.scene_art_dir, key)
+            if found is None:
+                continue
+            img_path, _ = found
+            meta = self._read_scene_meta(key)
+            if not meta:
+                continue
+            meta_place = str(meta.get("place_id") or "").strip()
+            if meta_place != place_id:
+                continue
+            meta_role = str(meta.get("role_id") or "").strip()
+            if meta_role and meta_role != role_id:
+                continue
+            meta_transit = str(meta.get("transit_bucket") or "").strip()
+            meta_en_route = bool((meta.get("capture") or {}).get("en_route")) if isinstance(meta.get("capture"), Mapping) else False
+            if not transit_bucket:
+                if meta_transit or meta_en_route:
+                    continue
+            else:
+                if not meta_transit:
+                    continue
+                if transit_prefix and not meta_transit.startswith(transit_prefix):
+                    continue
+                if transit_dest and not meta_transit.endswith(f":{transit_dest}"):
+                    continue
+            try:
+                mtime_ns = int(img_path.stat().st_mtime_ns)
+            except OSError:
+                mtime_ns = 0
+            # Prefer immutable art_* keys slightly on identical timestamps so art_key is canonical
+            is_immutable = 1 if key.startswith("art_") else 0
+            rank = (str(meta.get("updated_at") or ""), mtime_ns, is_immutable)
+            meta_room = str(meta.get("room_id") or "").strip()
+            if room_id and meta_room == room_id:
+                room_matches.append((rank, key, meta))
+            else:
+                place_matches.append((rank, key, meta))
+
+        for bucket, reason in ((room_matches, "room_fallback"), (place_matches, "place_fallback")):
+            if not bucket:
+                continue
+            bucket.sort(key=lambda item: item[0], reverse=True)
+            for _rank, key, meta in bucket:
+                cand_loaded = self._read_image_by_key(self.scene_art_dir, key, role_id=role_id, world_id=world_id)
+                if cand_loaded is not None:
+                    return key, cand_loaded, meta, reason
+        return None
+
     def get_scene_art_info(
         self,
         snapshot: SceneSnapshot | Mapping[str, Any],
         *,
         include_data_url: bool = False,
+        allow_fallback: bool = True,
     ) -> dict[str, Any]:
         sig_parts = _extract_scene_signature_parts(snapshot)
         cache_key = self._scene_file_key(sig_parts)
         backend_avail, backend_label = self.get_backend_availability(role_id=sig_parts["role_id"])
-        loaded = self._read_image_by_key(self.scene_art_dir, cache_key)
-        if loaded is None:
+        resolved = self._resolve_scene_art_entry(sig_parts, allow_fallback=allow_fallback)
+        if resolved is None:
             return {
                 "has_art": False,
                 "cache_key": cache_key,
@@ -1364,19 +1478,25 @@ class SceneArtProvidersMixin:
                 "backend_label": backend_label,
                 "generated_at": "",
                 "prompt_preview": "",
+                "matched_reason": "miss",
             }
 
+        serving_key, loaded, meta, matched_reason = resolved
         raw, mime, etag = loaded
         media_target = MediaTarget.resolve(self.service, sig_parts["role_id"], sig_parts["world_id"])
-        meta: dict[str, Any] = {}
-        try:
-            meta_path = self._safe_file(self.scene_art_dir, f"{cache_key}.meta.json")
-            if meta_path.is_file():
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            meta = {}
-
-        art_key = str(meta.get("art_key") or "").strip()
+        meta_art_key = str(meta.get("art_key") or "").strip()
+        meta_cache_key = str(meta.get("cache_key") or "").strip()
+        if matched_reason == "exact":
+            eff_cache_key = cache_key
+            eff_art_key = meta_art_key or cache_key
+            eff_url_key = cache_key
+        else:
+            eff_art_key = meta_art_key or serving_key
+            if meta_cache_key and not meta_cache_key.startswith("art_"):
+                eff_cache_key = meta_cache_key
+            else:
+                eff_cache_key = serving_key
+            eff_url_key = serving_key
         img_w = 0
         img_h = 0
         if Image is not None and raw:
@@ -1393,9 +1513,11 @@ class SceneArtProvidersMixin:
         )
         info: dict[str, Any] = {
             "has_art": True,
+            "matched_reason": matched_reason,
             "capture": dict(meta["capture"]) if isinstance(meta.get("capture"), Mapping) else {},
-            "cache_key": cache_key,
-            "art_key": art_key or cache_key,
+            "cache_key": eff_cache_key,
+            "art_key": eff_art_key,
+            "place_id": sig_parts["place_id"],
             "signature": sig_parts["signature"],
             "room_id": sig_parts["room_id"],
             "mood_label": sig_parts["mood_label"],
@@ -1405,8 +1527,8 @@ class SceneArtProvidersMixin:
             "height": img_h,
             "etag": etag,
             "mime_type": mime,
-            "image_url": media_target.link(f"./api/scene/art/{cache_key}", etag),
-            "immutable_image_url": media_target.link(f"./api/scene/art/{art_key or cache_key}", etag),
+            "image_url": media_target.link(f"./api/scene/art/{eff_url_key}", etag),
+            "immutable_image_url": media_target.link(f"./api/scene/art/{eff_art_key}", etag),
             "backend_available": backend_avail,
             "backend_label": str(meta.get("backend") or backend_label),
             "generated_at": str(meta.get("updated_at") or ""),
@@ -1416,7 +1538,7 @@ class SceneArtProvidersMixin:
             p_bytes, p_mime = _make_inline_preview(
                 raw,
                 mime,
-                cache_key=f"scene_art:{cache_key}",
+                cache_key=f"scene_art:{eff_cache_key}",
                 etag=f"{etag}:{len(raw)}",
             )
             info["data_url"] = f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}"
@@ -1427,12 +1549,14 @@ class SceneArtProvidersMixin:
         snapshot: SceneSnapshot,
         *,
         include_data_url: bool = False,
+        allow_fallback: bool = True,
     ) -> dict[str, Any]:
         """Offload scene art disk read + optional PIL inline preview transcode off the event loop."""
         return await asyncio.to_thread(
             self.get_scene_art_info,
             snapshot,
             include_data_url=include_data_url,
+            allow_fallback=allow_fallback,
         )
 
     def get_scene_art_bytes(self, cache_key: str, **scope: Any) -> tuple[bytes, str, str] | None:
@@ -1443,19 +1567,29 @@ class SceneArtProvidersMixin:
         if loaded is None:
             return None
         raw, mime, etag = loaded
+        meta = self._read_scene_meta(cache_key)
+        meta_cache_key = str(meta.get("cache_key") or "").strip()
+        meta_art_key = str(meta.get("art_key") or "").strip()
+        is_art_lookup = str(cache_key or "").startswith("art_")
+        # NEVER overwrite canonical cache_key with art_key when queried by art_key!
+        canonical_cache_key = meta_cache_key if meta_cache_key else ("" if is_art_lookup else cache_key)
+        canonical_art_key = meta_art_key if meta_art_key else (cache_key if is_art_lookup else "")
+        preview_key = canonical_cache_key or cache_key
         p_bytes, p_mime = _make_inline_preview(
             raw,
             mime,
-            cache_key=f"scene_art:{cache_key}",
+            cache_key=f"scene_art:{preview_key}",
             etag=f"{etag}:{len(raw)}",
         )
         return {
-            "cache_key": cache_key,
+            "requested_key": cache_key,
+            "cache_key": canonical_cache_key,
+            "art_key": canonical_art_key,
             "etag": etag,
             "mime_type": p_mime,
             "data_url": f"data:{p_mime};base64,{base64.b64encode(p_bytes).decode('ascii')}",
         }
 
-    async def get_scene_art_data_url_async(self, cache_key: str) -> dict[str, Any] | None:
+    async def get_scene_art_data_url_async(self, cache_key: str, **scope: Any) -> dict[str, Any] | None:
         """Non-blocking scene art inline data-URL loader (thread-pool + bounded LRU preview cache)."""
-        return await asyncio.to_thread(self.get_scene_art_data_url, cache_key)
+        return await asyncio.to_thread(self.get_scene_art_data_url, cache_key, **scope)

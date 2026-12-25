@@ -62,6 +62,16 @@ export function detectStageAspectRatio(stageEl) {
   return "3:4";
 }
 
+function resolveSafeStageArtSrc(state) {
+  const art = state?.scene_art || state?.scene_snapshot?.scene_art || null;
+  if (state?.resolvedSceneArtSrc) return String(state.resolvedSceneArtSrc);
+  if (art?.has_art === false) return "";
+  const rawBackdrop = String(state?.scene_snapshot?.backdrop_url || "").trim();
+  if (!rawBackdrop) return "";
+  if (apiClient.isDashboardHost && !/^(?:data:|blob:|https?:\/\/)/i.test(rawBackdrop)) return "";
+  return rawBackdrop;
+}
+
 function artworkTarget(state) {
   const art = state?.scene_art || state?.scene_snapshot?.scene_art || null;
   const role_id = String(state?.world?.role_id || "");
@@ -71,7 +81,7 @@ function artworkTarget(state) {
   const art_key = String(art?.art_key || "");
   const cache_key = String(art?.cache_key || "");
   const etag = String(art?.etag || "");
-  const src = String(state?.resolvedSceneArtSrc || (art?.has_art === false ? "" : state?.scene_snapshot?.backdrop_url) || "");
+  const src = resolveSafeStageArtSrc(state);
   const has_art = Boolean(art?.has_art || src);
   const id = art_key || cache_key || src;
   const key = has_art ? [role_id, world_id, scope, place_id, art_key, cache_key, etag, id].join("|") : "";
@@ -133,7 +143,7 @@ export class SceneArtGallery {
   syncFromState(state) {
     const art = state?.scene_art || state?.scene_snapshot?.scene_art || null;
     const target = artworkTarget(state);
-    const src = state?.resolvedSceneArtSrc || (art?.has_art === false ? "" : state?.scene_snapshot?.backdrop_url) || "";
+    const src = resolveSafeStageArtSrc(state);
     const hasArt = Boolean(src);
     if (this._lbSrc && (this._lbTarget !== store.target || src !== this._lbSrc)) this.closeFullscreenLightbox();
     const sig = `${target.key}|${JSON.stringify(art?.framing || null)}`;
@@ -416,7 +426,7 @@ export class SceneArtGallery {
   }
 
   togglePureArt(forced = null) {
-    const hasArt = Boolean(store.state.resolvedSceneArtSrc || store.state.scene_snapshot?.backdrop_url);
+    const hasArt = Boolean(resolveSafeStageArtSrc(store.state));
     if (!hasArt && forced !== false) return;
     const prev = this.pureArtMode;
     this.pureArtMode = forced === null ? !this.pureArtMode : Boolean(forced);
@@ -434,7 +444,7 @@ export class SceneArtGallery {
   }
 
   openFullscreenLightbox() {
-    const src = store.state.resolvedSceneArtSrc || store.state.scene_snapshot?.backdrop_url || "";
+    const src = resolveSafeStageArtSrc(store.state);
     if (!src) return;
     const modal = this._el("scene-art-lightbox");
     const img = this._el("scene-art-lb-img");
@@ -525,7 +535,7 @@ export class SceneArtGallery {
     // Click scene artwork -> Fullscreen Lightbox (when not adjusting crop)
     this._el("scene-backdrop")?.addEventListener("click", () => {
       if (this.cropAdjusting) return;
-      const hasArt = Boolean(store.state.resolvedSceneArtSrc || store.state.scene_snapshot?.backdrop_url);
+      const hasArt = Boolean(resolveSafeStageArtSrc(store.state));
       if (hasArt) this.openFullscreenLightbox();
     });
 

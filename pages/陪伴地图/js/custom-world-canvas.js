@@ -10,6 +10,7 @@
 
 import { roleMonogram } from "./avatar-state.js";
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
+import { resolvePhotoSrc } from "./photo-pin-hydrator.js";
 import { formatJourneyProgress, isPlaceUndiscovered } from "./journey-planner.js";
 import { VirtualWorldEditor } from "./virtual-world-editor.js";
 import { bindCustomInput } from "./custom-world-input.js";
@@ -655,11 +656,11 @@ export class CustomWorldCanvas {
         .map((pin) => {
           const pos = posMap.get(pin.place_id);
           if (!pos) return "";
-          const imgSrc = pin.data_url || pin.thumb_ref;
+          const imgSrc = resolvePhotoSrc(pin, apiClient);
           return `
             <g class="mc-custom-photo" data-photo-id="${esc(pin.pin_id)}" transform="translate(${(pos.x + 25).toFixed(1)}, ${(pos.y - 22).toFixed(1)})" style="cursor:pointer;">
               <rect x="-11" y="-13" width="22" height="25" rx="3" fill="#ffffff" stroke="var(--mc-accent)" stroke-width="1.3" />
-              <image href="${esc(imgSrc)}" x="-9" y="-11" width="18" height="16" preserveAspectRatio="xMidYMid slice" />
+              ${imgSrc ? `<image href="${esc(imgSrc)}" x="-9" y="-11" width="18" height="16" preserveAspectRatio="xMidYMid slice" />` : `<text x="0" y="0" text-anchor="middle" font-size="9" aria-hidden="true">📷</text>`}
             </g>
           `;
         })

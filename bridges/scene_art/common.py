@@ -376,6 +376,7 @@ def _extract_scene_signature_parts(snapshot: SceneSnapshot | Mapping[str, Any]) 
         mood_label = str(live_mood.get("mood_label") or snapshot.mood_label or snapshot.mood or "").strip()
         solar = str(snapshot.solar_phase or "afternoon").strip()
         weather_code = str((snapshot.weather or {}).get("code") or "clear").strip()
+        indoor_or_outdoor = str(snapshot.indoor_or_outdoor or "").strip().lower()
         status = str(snapshot.status or "staying").strip().lower()
         transit = snapshot.transit if isinstance(snapshot.transit, Mapping) else None
     else:
@@ -392,6 +393,7 @@ def _extract_scene_signature_parts(snapshot: SceneSnapshot | Mapping[str, Any]) 
         ).strip()
         solar = str(snapshot.get("solar_phase") or "afternoon").strip()
         weather_code = str(((snapshot.get("weather") or {}).get("code")) or "clear").strip()
+        indoor_or_outdoor = str(snapshot.get("indoor_or_outdoor") or "").strip().lower()
         status = str(snapshot.get("status") or "staying").strip().lower()
         transit = snapshot.get("transit") if isinstance(snapshot.get("transit"), Mapping) else None
 
@@ -417,6 +419,7 @@ def _extract_scene_signature_parts(snapshot: SceneSnapshot | Mapping[str, Any]) 
         "solar_phase": solar,
         "time_period": time_period,
         "weather_code": weather_code,
+        "indoor_or_outdoor": indoor_or_outdoor,
         "status": status,
         "transit_mode": transit_mode,
         "to_place_id": to_place_id,
@@ -440,17 +443,20 @@ def _scene_cache_key(
     room_id: str = "",
     mood_label: str = "",
     transit_bucket: str = "",
+    indoor_or_outdoor: str = "",
 ) -> str:
     tb = str(transit_bucket or "").strip()
+    is_indoor = str(indoor_or_outdoor or "").strip().lower() == "indoor" and not tb
+    weather_part = "indoor" if is_indoor else _weather_bucket(weather_code)
     if tb:
         raw = (
             f"{role_id}|{place_id}|{str(room_id or '').strip()}|"
-            f"{str(mood_label or '').strip()}|{_time_bucket(solar_phase)}|{_weather_bucket(weather_code)}|{tb}"
+            f"{str(mood_label or '').strip()}|{_time_bucket(solar_phase)}|{weather_part}|{tb}"
         )
     else:
         raw = (
             f"{role_id}|{place_id}|{str(room_id or '').strip()}|"
-            f"{str(mood_label or '').strip()}|{_time_bucket(solar_phase)}|{_weather_bucket(weather_code)}"
+            f"{str(mood_label or '').strip()}|{_time_bucket(solar_phase)}|{weather_part}"
         )
     digest = hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:20]
     return f"sc_{sanitize_role_slug(role_id)[:16]}_{digest}"

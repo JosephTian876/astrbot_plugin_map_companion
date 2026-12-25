@@ -125,6 +125,35 @@ class MediaStorageMixin:
                     return row["digest"]
             return row["digest"] if not public and row["owner_key"] == owner else None
 
+    def list_authorized_media_keys(
+        self,
+        kind: str,
+        *,
+        role_id: str,
+        world_id: str,
+        limit: int = 200,
+    ) -> list[str]:
+        """Return authorized ``private_media_files`` keys for ``(role_id, world_id)``, newest first."""
+        rid = str(role_id or "").strip()
+        wid = str(world_id or "").strip()
+        if not rid or not wid:
+            return []
+        owner = self.private_owner(rid)
+        if not owner:
+            return []
+        lim = max(1, min(500, int(limit)))
+        with self._lock:
+            world = self.get_world(wid)
+            if not world or world.role_id != rid:
+                return []
+            rows = self._conn.execute(
+                """SELECT media_key FROM private_media_files
+                WHERE kind=? AND owner_key=? AND role_id=? AND world_id=?
+                ORDER BY rowid DESC LIMIT ?""",
+                (kind, owner, rid, wid, lim),
+            ).fetchall()
+        return [str(r["media_key"]) for r in rows]
+
     def resolve_legacy_photo_pin_for_media(
         self,
         key: str,

@@ -175,7 +175,7 @@ class SceneArtGenerationMixin:
             capture["arrival_log_id"] = arrival_log_id
 
         if not force and not clean_custom_note and not clean_prompt_override and eff_mode != "edit" and eff_prompt_mode == "blend_scene":
-            existing = await self.get_scene_art_info_async(snap, include_data_url=True)
+            existing = await self.get_scene_art_info_async(snap, include_data_url=True, allow_fallback=False)
             cached_ratio = str(existing.get("aspect_ratio") or "").strip()
             ratio_matches = (
                 eff_trigger.startswith("auto")
@@ -242,7 +242,9 @@ class SceneArtGenerationMixin:
         base_bytes: bytes | None = None
         if eff_mode == "edit":
             caps = self.get_scene_art_capabilities(snap)
-            base_found = self._load_scene_edit_base_bytes(cache_key, base_cache_key=base_cache_key)
+            base_found = self._load_scene_edit_base_bytes(
+                cache_key, base_cache_key=base_cache_key, sig_parts=sig_parts
+            )
             if base_found is None:
                 return {
                     "ok": False,
@@ -540,13 +542,69 @@ class SceneArtGenerationMixin:
             meta=common_meta, media_target=media_target,
             max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
         )
+        # Re-compute live cache_key at save time: if weather/mood/time drifted during
+        # the 25-110s generation while still in the same (role_id, world_id, place_id, room_id),
+        # alias/write the live current_cache_key pointer too so the fresh artwork never vanishes!
+        live_cache_key = ""
+        live_sig_parts: dict[str, str] | None = None
+        live_snap_for_info: SceneSnapshot = snap
+        try:
+            live_rid, live_world, live_presence, live_current_place = await asyncio.to_thread(
+                self.service.resolve_active_context, role_id=rid
+            )
+            if live_rid == rid and live_world.world_id == world.world_id:
+                live_place = (
+                    await asyncio.to_thread(self.service.storage.get_place, live_world.world_id, target_place.place_id)
+                    if place_id
+                    else live_current_place
+                )
+                if live_place is not None and live_place.place_id == target_place.place_id:
+                    cand_snap = await self.service._build_snapshot_async(
+                        world=live_world, presence=live_presence, place=live_place, scope_kind=eff_scope
+                    )
+                    cand_parts = _extract_scene_signature_parts(cand_snap)
+                    if (
+                        cand_parts["place_id"] == sig_parts["place_id"]
+                        and cand_parts["room_id"] == sig_parts["room_id"]
+                        and cand_parts["transit_bucket"] == sig_parts["transit_bucket"]
+                    ):
+                        cand_key = self._scene_file_key(cand_parts)
+                        if cand_key and cand_key != cache_key:
+                            live_cache_key = cand_key
+                            live_sig_parts = cand_parts
+                            live_snap_for_info = cand_snap
+        except Exception:
+            live_cache_key = ""
+            live_sig_parts = None
+
+        if live_cache_key and live_sig_parts is not None:
+            live_meta = {
+                **common_meta,
+                "cache_key": live_cache_key,
+                "origin_cache_key": cache_key,
+                "mood_label": live_sig_parts["mood_label"],
+                "time_period": live_sig_parts["time_period"],
+                "signature": live_sig_parts["signature"],
+                "solar_phase": live_sig_parts["solar_phase"],
+                "weather_code": live_sig_parts["weather_code"],
+            }
+            await asyncio.to_thread(
+                self._write_image_by_key, self.scene_art_dir,
+                live_cache_key,
+                raw_bytes,
+                meta=live_meta, media_target=media_target,
+                max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
+            )
+
+        effective_cache_key = live_cache_key or cache_key
         saved_image_path = self._safe_file(self.scene_art_dir, f"{art_key}.{saved_ext}")
         immutable_art_url = media_target.link(f"./api/scene/art/{art_key}", saved_etag)
-        art_info = await self.get_scene_art_info_async(snap, include_data_url=True)
+        art_info = await self.get_scene_art_info_async(live_snap_for_info, include_data_url=True)
         art_info["art_key"] = art_key
+        art_info["cache_key"] = effective_cache_key
         art_info["immutable_image_url"] = immutable_art_url
         art_info["framing"] = self.service.get_scene_art_framing(
-            cache_key=cache_key, place_id=target_place.place_id
+            cache_key=effective_cache_key, place_id=target_place.place_id
         )
 
         # Auto-persist into SQLite Travel Journal Album pointing at immutable art_{uuid12}!

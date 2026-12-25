@@ -141,6 +141,7 @@ export class ArtJobTracker {
     const seen = readSeenJobs();
     const nowMs = Date.now();
     let hasRunning = false;
+    let removedAny = false;
     let latestNewDone = null;
 
     for (const job of artJobs) {
@@ -148,18 +149,22 @@ export class ArtJobTracker {
       if (job.status === "running" || job.status === "queued") {
         this._activeJobs.set(job.job_id, job);
         hasRunning = true;
-      } else if (job.status === "completed" && !seen.has(job.job_id) && !this._finalizedIds.has(job.job_id)) {
-        const ts = Date.parse(job.completed_at || job.updated_at || "");
-        if (!Number.isFinite(ts) || nowMs - ts <= RECENT_COMPLETION_WINDOW_MS) {
-          markJobSeen(job.job_id);
-          if (!latestNewDone) latestNewDone = job;
+      } else {
+        if (this._activeJobs.delete(job.job_id)) removedAny = true;
+        if (job.status === "completed" && !seen.has(job.job_id) && !this._finalizedIds.has(job.job_id)) {
+          const ts = Date.parse(job.completed_at || job.updated_at || "");
+          if (!Number.isFinite(ts) || nowMs - ts <= RECENT_COMPLETION_WINDOW_MS) {
+            markJobSeen(job.job_id);
+            if (!latestNewDone) latestNewDone = job;
+          }
         }
       }
     }
 
-    if (hasRunning) {
+    if (hasRunning || removedAny) {
       this._syncGeneratingFlags();
-      this._ensurePolling();
+      if (hasRunning) this._ensurePolling();
+      else this._stopPollingIfIdle();
     }
     if (latestNewDone) {
       this._finalizeJob(latestNewDone, { fromReload: true });
@@ -169,6 +174,10 @@ export class ArtJobTracker {
   trackJob(job) {
     if (this._destroyed || !job || !job.job_id) return;
     if (job.status === "completed" || job.status === "failed") {
+      if (this._activeJobs.delete(job.job_id)) {
+        this._syncGeneratingFlags();
+        this._stopPollingIfIdle();
+      }
       this._finalizeJob(job, { fromReload: false });
       return;
     }
@@ -228,9 +237,12 @@ export class ArtJobTracker {
       if (job) {
         if (job.status === "running" || job.status === "queued") {
           this._activeJobs.set(jobId, tracked ? { ...tracked, ...job } : job);
+          this._syncGeneratingFlags();
           this._ensurePolling();
         } else if (job.status === "completed" || job.status === "failed") {
           this._activeJobs.delete(jobId);
+          this._syncGeneratingFlags();
+          this._stopPollingIfIdle();
           await this._finalizeJob(job, { fromReload: false });
         }
         this._syncGeneratingFlags();
@@ -274,12 +286,15 @@ export class ArtJobTracker {
           const job = data?.job;
           if (!job) {
             this._activeJobs.delete(jobId);
+            this._syncGeneratingFlags();
             continue;
           }
           if (job.status === "running" || job.status === "queued") {
             this._activeJobs.set(jobId, tracked ? { ...tracked, ...job } : job);
           } else if (job.status === "completed" || job.status === "failed") {
             this._activeJobs.delete(jobId);
+            this._syncGeneratingFlags();
+            this._stopPollingIfIdle();
             await this._finalizeJob(tracked ? { ...tracked, ...job } : job, { fromReload: false });
           }
         } catch (_) {
@@ -337,7 +352,14 @@ export class ArtJobTracker {
           if (apiClient.isDashboardHost && !art.data_url && lookupKey) {
             try {
               const loaded = await apiClient.getSceneArtData(lookupKey, { role_id: targetAtStart.role_id, world_id: targetAtStart.world_id });
-              if (loaded?.data_url) art = { ...art, ...loaded };
+              if (loaded?.data_url) {
+                art = {
+                  ...art,
+                  data_url: loaded.data_url,
+                  mime_type: loaded.mime_type || art.mime_type,
+                  etag: loaded.etag || art.etag,
+                };
+              }
             } catch (_) {
               /* fallback to snapshot refresh */
             }
@@ -345,6 +367,17 @@ export class ArtJobTracker {
           if (this._destroyed || store.target !== targetAtStart) return;
           const curPlace = store.state.scene_snapshot?.place_id || "";
           if (!jobPlaceId || !curPlace || jobPlaceId === curPlace) {
+            if (this.app) {
+              this.app._lastFinalizedSceneArt = {
+                role_id: targetAtStart.role_id || "",
+                world_id: targetAtStart.world_id || "",
+                place_id: jobPlaceId || curPlace,
+                room_id: art.room_id || store.state.scene_snapshot?.room_id || "",
+                art_key: art.art_key || "",
+                cache_key: art.cache_key || "",
+                at: Date.now(),
+              };
+            }
             store.applySceneArt(art, { isDashboardHost: apiClient.isDashboardHost });
           }
         }
@@ -357,7 +390,7 @@ export class ArtJobTracker {
           (art && art.has_art && (art.image_url || art.immutable_image_url || art.data_url || art.art_url || art.art_key || art.cache_key)) ||
           store.state.resolvedSceneArtSrc ||
           (store.state.scene_art?.has_art && (store.state.scene_art?.image_url || store.state.scene_art?.data_url || store.state.scene_art?.art_url)) ||
-          store.state.scene_snapshot?.backdrop_url
+          (!apiClient.isDashboardHost && store.state.scene_snapshot?.backdrop_url)
         );
         dismissQueuedToast();
         if (!hasRenderedArt) {

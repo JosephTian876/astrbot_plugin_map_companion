@@ -398,11 +398,15 @@ class SceneArtMediaJobsMixin:
         out = dict(job)
         res = dict(out.get("result") or {}) if isinstance(out.get("result"), Mapping) else {}
         if include_data_url and out.get("status") == "completed":
+            job_scope = {
+                "role_id": str(out.get("role_id") or ""),
+                "world_id": str(out.get("world_id") or ""),
+            }
             if out.get("kind") == "scene_art":
                 sa = res.get("scene_art") if isinstance(res.get("scene_art"), Mapping) else {}
                 ck = str(sa.get("art_key") or sa.get("cache_key") or "")
                 if ck and not sa.get("data_url"):
-                    loaded = self.get_scene_art_data_url(ck)
+                    loaded = self.get_scene_art_data_url(ck, **job_scope)
                     if loaded:
                         sa_copy = dict(sa)
                         sa_copy["data_url"] = loaded["data_url"]
@@ -410,7 +414,7 @@ class SceneArtMediaJobsMixin:
             else:
                 ak = str(res.get("art_key") or res.get("cache_key") or "")
                 if ak and not res.get("data_url"):
-                    loaded = self.get_map_art_data_url(ak)
+                    loaded = self.get_map_art_data_url(ak, **job_scope)
                     if loaded:
                         res["data_url"] = loaded["data_url"]
         out["result"] = res
@@ -426,9 +430,22 @@ class SceneArtMediaJobsMixin:
             return None
         return self._hydrate_job_result(job, include_data_url=include_data_url)
 
-    async def get_art_job_async(self, job_id: str, *, include_data_url: bool = False) -> dict[str, Any] | None:
+    async def get_art_job_async(
+        self,
+        job_id: str,
+        *,
+        include_data_url: bool = False,
+        role_id: str | None = None,
+        world_id: str | None = None,
+    ) -> dict[str, Any] | None:
         """Non-blocking art job lookup (offloads preview hydration when requested)."""
-        return await asyncio.to_thread(self.get_art_job, job_id, include_data_url=include_data_url)
+        return await asyncio.to_thread(
+            self.get_art_job,
+            job_id,
+            include_data_url=include_data_url,
+            role_id=role_id,
+            world_id=world_id,
+        )
 
     def list_art_jobs(
         self,
@@ -785,7 +802,7 @@ class SceneArtMediaJobsMixin:
                 snap = await self.service._build_snapshot_async(
                     world=world, presence=presence, place=target_place, scope_kind="private"
                 )
-            art_info = await self.get_scene_art_info_async(snap, include_data_url=False)
+            art_info = await self.get_scene_art_info_async(snap, include_data_url=False, allow_fallback=False)
             sig = str(art_info.get("signature") or build_scene_signature(snap))
             if art_info.get("has_art"):
                 art_key = str(art_info.get("art_key") or "")

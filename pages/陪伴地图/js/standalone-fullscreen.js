@@ -231,6 +231,32 @@ export async function openStandaloneFullscreen({
   return { tier: 3, opened: false, url: targetUrl, reason };
 }
 
+export async function openStandalonePageAction(app, store, apiClient, standalonePort = 18768) {
+  const target = store.target;
+  const url = computeReachableStandaloneUrl({
+    scope: target.scope,
+    standaloneEnabled: store.state.standalone_enabled !== false && (!apiClient.isDashboardHost || store.state.standalone_available === true),
+    tunnelUrl: store.state.tunnel?.public_url || "",
+    standalonePort,
+    isDashboardHost: apiClient.isDashboardHost,
+  });
+  return openStandaloneFullscreen({
+    url,
+    apiClient,
+    onTheaterFullscreen: () => {
+      if (target !== store.target || document.fullscreenElement || !canUseNativeFullscreen()) return;
+      document.documentElement.requestFullscreen().catch(() => {});
+    },
+    onShowPopover: (address) => {
+      if (target !== store.target) return;
+      showStandaloneAddress(address, target);
+    },
+    onToast: (message, type) => {
+      if (target === store.target) app.ui.toast(message, type);
+    },
+  });
+}
+
 // ==================== 轻量化邻域瓦片预热提示 (POST /api/tiles/prefetch) ====================
 
 export function computeTileCoordsFromLatLng(lat, lng, zoom) {

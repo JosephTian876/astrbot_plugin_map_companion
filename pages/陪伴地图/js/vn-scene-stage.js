@@ -17,6 +17,7 @@ import { ensureAndSwitchToPlaceIndoor } from "./indoor-architect-panel.js";
 import { resolveTransitModeMeta } from "./mc-icons.js";
 import { store } from "./state-store.js";
 import { mergeMemories } from "./memory-records.js";
+import { resolvePhotoSrc } from "./photo-pin-hydrator.js";
 
 function esc(str) {
   return String(str ?? "")
@@ -343,7 +344,12 @@ export class VnSceneStage {
     this.dom.stage.dataset.indoor = indoorFlag;
     this.dom.stage.dataset.commuting = isCommuting ? "true" : "false";
 
-    const artSrc = state.resolvedSceneArtSrc || (state.scene_art?.has_art === false ? "" : snap.backdrop_url) || "";
+    const rawBackdrop = state.scene_art?.has_art === false ? "" : String(snap.backdrop_url || "").trim();
+    const safeBackdrop =
+      rawBackdrop && (!apiClient.isDashboardHost || /^(?:data:|blob:|https?:\/\/)/i.test(rawBackdrop))
+        ? rawBackdrop
+        : "";
+    const artSrc = state.resolvedSceneArtSrc || safeBackdrop || "";
     const hasAiArt = Boolean(artSrc);
     const generating = Boolean(state.sceneArtGenerating);
     this.dom.stage.classList.toggle("has-scene-art", hasAiArt);
@@ -612,17 +618,22 @@ export class VnSceneStage {
         return;
       }
       this.dom.drawerBody.innerHTML = photos
-        .map(
-          (pin) => `
+        .map((pin) => {
+          const src = resolvePhotoSrc(pin, apiClient, store.target);
+          return `
           <button type="button" class="mc-polaroid-mini" data-open-pin="${esc(pin.pin_id)}" style="width:100%;">
-            <div class="mc-polaroid-thumb">
-              <img src="${esc(pin.data_url || pin.thumb_ref)}" alt="${esc(pin.caption || "")}" loading="lazy" />
+            <div class="mc-polaroid-thumb${src ? "" : " is-photo-fallback"}">
+              ${
+                src
+                  ? `<img src="${esc(src)}" alt="${esc(pin.caption || "")}" loading="lazy" />`
+                  : `<span class="mc-ml-photo-fallback" aria-hidden="true">📷</span>`
+              }
               <span class="mc-polaroid-date">${esc(String(pin.taken_at || "").slice(0, 10))}</span>
             </div>
             <div class="mc-polaroid-caption">${esc(pin.caption || "")}</div>
           </button>
-        `
-        )
+        `;
+        })
         .join("");
       this.dom.drawerBody.querySelectorAll("[data-open-pin]").forEach((btn) => {
         btn.addEventListener("click", () => {
