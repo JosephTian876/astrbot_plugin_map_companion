@@ -847,6 +847,13 @@ class MapCompanionService(
                      "place_id", "scope_user_id", "scope_role_id")
                     if row.get(k) or data.get(k)
                 }
+                if field == "job":
+                    job_kind = row.get("kind") or data.get("kind")
+                    job_status = row.get("status") or data.get("status")
+                    if job_kind:
+                        notice["kind"] = job_kind
+                    if job_status:
+                        notice["status"] = job_status
                 data = {
                     **notice, "event_id": data.get("event_id") or uuid4().hex,
                     "revision": data.get("revision") or self.current_state_revision(),

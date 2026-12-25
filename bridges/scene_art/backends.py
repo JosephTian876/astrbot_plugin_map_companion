@@ -19,6 +19,8 @@ from typing import Any
 from uuid import uuid4
 
 from .. import diagnostics
+from ..approved_artifacts import ApprovedArtifacts, ArtifactError
+from ..extension_window import ExtensionWindow
 from .common import *  # noqa: F401,F403
 from .common import (
     ArtVisionReviewGate,
@@ -77,20 +79,41 @@ from .common import (
 
 
 class SceneArtBackendsMixin:
+    _CEP_V2_IMAGE_POLL_INITIAL_S: float = 0.4
+    _CEP_V2_IMAGE_POLL_MAX_S: float = 2.0
+    _CEP_V2_IMAGE_POLL_TIMEOUT_S: float = 120.0
+
     # ---------------------------------------- Real AI Scene Art Generation
     def _read_role_appearance_hints(self, controller: Any) -> str:
-        """Safely pull character appearance tags from private_companion role.profile config or profile hook."""
+        """Safely pull character appearance tags from private_companion role.profile config or CEP v2 snapshot."""
         def _from_connected_profile() -> str:
             try:
                 prof = self.service._connected_role_profile()
             except Exception:
                 prof = {}
-            if not isinstance(prof, Mapping):
-                return ""
-            for key in ("appearance_hint", "image_identity_hint", "appearance"):
-                val = str(prof.get(key) or "").strip()
-                if val:
-                    return val[:220]
+            if isinstance(prof, Mapping):
+                for key in ("appearance_hint", "image_identity_hint", "appearance"):
+                    val = str(prof.get(key) or "").strip()
+                    if val:
+                        return val[:220]
+            if self._companion_bridge is not None and callable(
+                getattr(self._companion_bridge, "get_companion_snapshot", None)
+            ):
+                try:
+                    snap = self._companion_bridge.get_companion_snapshot()
+                except Exception:
+                    snap = {}
+                if isinstance(snap, Mapping):
+                    containers: list[Mapping[str, Any]] = [snap]
+                    for nested_key in ("role_profile", "persona", "profile"):
+                        sub = snap.get(nested_key)
+                        if isinstance(sub, Mapping):
+                            containers.append(sub)
+                    for box in containers:
+                        for key in ("appearance_hint", "image_identity_hint", "appearance_points", "appearance"):
+                            val = str(box.get(key) or "").strip()
+                            if val:
+                                return val[:220]
             return ""
 
         if controller is None:
@@ -144,10 +167,21 @@ class SceneArtBackendsMixin:
                     outfit = str(snap.get("today_outfit") or "").strip()
                     if outfit:
                         return outfit[:200]
+                    daily = snap.get("daily_outfit")
+                    if isinstance(daily, Mapping):
+                        joined = ", ".join(
+                            str(daily.get(k) or "").strip()
+                            for k in ("summary", "description", "outfit", "top", "bottom", "outerwear", "accessories")
+                            if str(daily.get(k) or "").strip()
+                        )
+                        if joined:
+                            return joined[:200]
+                    elif isinstance(daily, str) and daily.strip():
+                        return daily.strip()[:200]
             except Exception:
                 pass
         api = self._host_api_fn()
-        if api is not None:
+        if api is not None and not isinstance(api, ExtensionWindow):
             getter = getattr(api, "get_today_outfit", None)
             if callable(getter):
                 try:
@@ -636,6 +670,315 @@ class SceneArtBackendsMixin:
                 return None
         return None
 
+    @staticmethod
+    def _record_backend_error(
+        *,
+        reason: str,
+        submitted: bool | None = None,
+        may_be_billed: bool | None = None,
+        retryable: bool | None = None,
+    ) -> None:
+        bucket = _IMAGE_TASK_RECEIPT.get()
+        if bucket is not None:
+            bucket["last_error_reason"] = str(reason or "").strip()
+            if submitted is not None:
+                bucket["submitted"] = bool(submitted)
+            if may_be_billed is not None:
+                bucket["may_be_billed"] = bool(may_be_billed)
+            if retryable is not None:
+                bucket["retryable"] = bool(retryable)
+
+    @staticmethod
+    def _build_cep_v2_ref(raw: bytes, role: str) -> dict[str, Any]:
+        data = bytes(raw)
+        return {
+            "role": role,
+            "content": data,
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+
+    @staticmethod
+    def _call_read_extension_artifact_sync(api: Any, artifact_id: str, role_id: str) -> Any:
+        if isinstance(api, ExtensionWindow):
+            return ApprovedArtifacts(api, role_id=role_id).read(artifact_id)
+        read_fn = getattr(api, "read_extension_artifact", None)
+        if not callable(read_fn):
+            return None
+        try:
+            params = inspect.signature(read_fn).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kw: dict[str, Any] = {}
+            if has_var_kw or "role_id" in params:
+                kw["role_id"] = role_id
+            if "artifact_id" in params:
+                return read_fn(artifact_id=artifact_id, **kw)
+            return read_fn(artifact_id, **kw)
+        except (TypeError, ValueError):
+            return read_fn(artifact_id, role_id=role_id)
+
+    async def _read_cep_v2_artifact_bytes(self, api: Any, artifact_id: str, role_id: str) -> bytes | None:
+        clean_id = str(artifact_id or "").strip()
+        if not clean_id:
+            return None
+        read_fn = getattr(api, "read_extension_artifact", None)
+        if not callable(read_fn):
+            return None
+        if inspect.iscoroutinefunction(read_fn):
+            try:
+                params = inspect.signature(read_fn).parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                kw: dict[str, Any] = {}
+                if has_var_kw or "role_id" in params:
+                    kw["role_id"] = role_id
+                if isinstance(api, ExtensionWindow):
+                    doc = await read_fn(clean_id, role_id=role_id)
+                elif "artifact_id" in params:
+                    doc = await read_fn(artifact_id=clean_id, **kw)
+                else:
+                    doc = await read_fn(clean_id, **kw)
+            except Exception as exc:
+                diagnostics.logger.debug("CEP v2 async read_extension_artifact failed: %s", type(exc).__name__)
+                return None
+            if isinstance(doc, Mapping) and doc.get("ok") is False:
+                return None
+            return self._coerce_image_bytes(doc)
+        try:
+            res = await asyncio.to_thread(self._call_read_extension_artifact_sync, api, clean_id, role_id)
+        except ArtifactError as exc:
+            self._record_backend_error(reason=exc.reason, submitted=True, may_be_billed=True, retryable=False)
+            diagnostics.logger.debug("CEP v2 ApprovedArtifacts.read rejected: %s", exc.reason)
+            return None
+        except Exception as exc:
+            diagnostics.logger.debug("CEP v2 read_extension_artifact failed: %s", type(exc).__name__)
+            return None
+        if isinstance(res, Mapping) and res.get("ok") is False:
+            return None
+        return self._coerce_image_bytes(res)
+
+    async def _invoke_cep_v2_extension_image(
+        self,
+        api: Any,
+        *,
+        prompt: str,
+        role_id: str,
+        cache_key: str,
+        operation: str,
+        include_character: bool,
+        base_image: bytes | None,
+        mask_bytes: bytes | None,
+        structure_ref: bytes | None,
+        reference_images: Sequence[bytes],
+        aspect_ratio: str,
+        negative_prompt: str,
+    ) -> tuple[tuple[bytes, str, bool] | None, bool]:
+        """Execute image generation/editing via CEP v2 ``submit_extension_image`` + status poll + artifact read.
+
+        Returns ``(result_or_none, stop_cross_fallback)``.
+        """
+        eff_ratio, _target_w, _target_h = resolve_aspect_ratio_dimensions(aspect_ratio)
+        clean_prompt = str(prompt or "").strip()[:16384]
+        clean_neg = str(negative_prompt or "").strip()[:8192]
+        if not clean_prompt:
+            self._record_backend_error(reason="invalid_image_request", submitted=False, may_be_billed=False, retryable=False)
+            return None, True
+
+        async def _submit_and_collect(
+            op_name: str,
+            cep_refs: list[dict[str, Any]],
+            *,
+            include_ratio: bool,
+        ) -> tuple[tuple[bytes, str, bool] | None, dict[str, Any] | None]:
+            req_id = f"map-{op_name}-{sanitize_role_slug(cache_key)[:36]}-{uuid4().hex[:10]}"[:120]
+            attempt = 1
+            payload: dict[str, Any] = {
+                "source_plugin": PLUGIN_ID,
+                "request_id": req_id,
+                "attempt": attempt,
+                "operation": op_name,
+                "prompt": clean_prompt,
+                "negative_prompt": clean_neg,
+                "include_character": bool(include_character),
+                "references": cep_refs,
+            }
+            if include_ratio and eff_ratio:
+                payload["aspect_ratio"] = eff_ratio
+
+            submit_fn = getattr(api, "submit_extension_image", None)
+            status_fn = getattr(api, "get_extension_image_status", None)
+            if not callable(submit_fn) or not callable(status_fn):
+                return None, {"ok": False, "status": "failed", "reason": "image_provider_unavailable", "submitted": False, "may_be_billed": False, "retryable": True}
+
+            res = submit_fn(payload, role_id=role_id)
+            if inspect.isawaitable(res):
+                res = await asyncio.wait_for(res, timeout=float(self._CEP_V2_IMAGE_POLL_TIMEOUT_S))
+            if not isinstance(res, Mapping):
+                return None, {"ok": False, "status": "unknown", "reason": "invalid_image_response", "submitted": True, "may_be_billed": True, "retryable": False}
+
+            deadline = time.monotonic() + max(0.5, float(self._CEP_V2_IMAGE_POLL_TIMEOUT_S))
+            delay = max(0.0, float(self._CEP_V2_IMAGE_POLL_INITIAL_S))
+            max_delay = max(delay, float(self._CEP_V2_IMAGE_POLL_MAX_S))
+
+            def _norm_status(doc: Mapping[str, Any]) -> str:
+                return str(doc.get("status") or "").strip().lower()
+
+            cur: Mapping[str, Any] = res
+            while _norm_status(cur) in ("accepted", "pending", "running", "prepared", "dispatching"):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None, {
+                        "ok": False,
+                        "status": "unknown",
+                        "reason": "image_generation_timeout",
+                        "submitted": True,
+                        "may_be_billed": True,
+                        "retryable": False,
+                    }
+                await asyncio.sleep(min(delay, remaining))
+                delay = min(max_delay, max(0.05, delay * 1.5)) if max_delay > 0 else 0.0
+                task_id = str(cur.get("task_id") or "").strip()
+                poll_kwargs: dict[str, Any] = {"request_id": req_id, "attempt": attempt, "role_id": role_id}
+                if not isinstance(api, ExtensionWindow) and task_id:
+                    try:
+                        sig_p = inspect.signature(status_fn).parameters
+                        if "task_id" in sig_p and "request_id" not in sig_p:
+                            poll_kwargs = {"task_id": task_id, "role_id": role_id}
+                    except (TypeError, ValueError):
+                        pass
+                polled = status_fn(**poll_kwargs)
+                if inspect.isawaitable(polled):
+                    polled = await asyncio.wait_for(polled, timeout=min(30.0, max(1.0, deadline - time.monotonic())))
+                if not isinstance(polled, Mapping):
+                    return None, {
+                        "ok": False,
+                        "status": "unknown",
+                        "reason": "invalid_image_status_response",
+                        "submitted": True,
+                        "may_be_billed": True,
+                        "retryable": False,
+                    }
+                cur = polled
+
+            if cur.get("ok") is True and _norm_status(cur) == "completed":
+                raw_bytes = self._coerce_image_bytes(cur)
+                if raw_bytes is None:
+                    artifact_id = str(cur.get("artifact_id") or "").strip()
+                    if artifact_id:
+                        raw_bytes = await self._read_cep_v2_artifact_bytes(api, artifact_id, role_id)
+                if raw_bytes is not None:
+                    prov_name = str(cur.get("provider") or "").strip()
+                    mod_name = str(cur.get("model") or "").strip()
+                    sent_mimes = [
+                        (detect_avatar_image_format(r["content"]) or ("image/png", "png"))[0]
+                        for r in cep_refs
+                    ]
+                    self._record_task_receipt(
+                        provider_id="private_companion",
+                        model_id=mod_name or prov_name or f"cep_v2:{op_name}",
+                        operation_key=req_id,
+                        reference_count_sent=len(sent_mimes),
+                        reference_mime_types=sent_mimes,
+                    )
+                    return (raw_bytes, "陪伴插件原生生图", bool(op_name == "mask_edit")), None
+                return None, {
+                    "ok": False,
+                    "status": "unknown",
+                    "reason": "artifact_read_failed",
+                    "submitted": True,
+                    "may_be_billed": True,
+                    "retryable": False,
+                }
+
+            return None, dict(cur)
+
+        # Build exact CEP v2 operation & reference schema (strict {"role", "content", "sha256"})
+        primary = base_image if base_image is not None else structure_ref
+        extras = list(reference_images or ())[:MAX_REFERENCE_IMAGES]
+
+        try:
+            if operation == "mask_edit" and primary is not None and mask_bytes is not None:
+                if not extras:
+                    mask_refs = [
+                        self._build_cep_v2_ref(primary, "edit_source"),
+                        self._build_cep_v2_ref(mask_bytes, "edit_mask"),
+                    ]
+                    got, err_doc = await _submit_and_collect("mask_edit", mask_refs, include_ratio=False)
+                    if got is not None:
+                        return got, True
+                    err_reason = str((err_doc or {}).get("reason") or (err_doc or {}).get("error") or "")
+                    unsent = bool(
+                        isinstance(err_doc, Mapping)
+                        and err_doc.get("submitted") is False
+                        and err_doc.get("may_be_billed") is False
+                    )
+                    if not (unsent and err_reason in ("unsupported_image_operation", "image_operation_disabled", "edit_mask_invalid", "invalid_mask_reference_roles")):
+                        self._record_backend_error(
+                            reason=err_reason or "image_execution_failed",
+                            submitted=err_doc.get("submitted") if isinstance(err_doc, Mapping) else None,
+                            may_be_billed=err_doc.get("may_be_billed") if isinstance(err_doc, Mapping) else None,
+                            retryable=err_doc.get("retryable") if isinstance(err_doc, Mapping) else None,
+                        )
+                        return None, not self._allows_cross_provider_fallback(err_doc)
+                # Fallback to reference-edit (unmasked pixels preserved by local composite_masked_edit)
+                edit_refs = [self._build_cep_v2_ref(primary, "edit_source")]
+                for extra in extras:
+                    edit_refs.append(self._build_cep_v2_ref(extra, "reference"))
+                got, err_doc = await _submit_and_collect("edit", edit_refs, include_ratio=False)
+                if got is not None:
+                    return (got[0], got[1], False), True
+                err_reason = str((err_doc or {}).get("reason") or (err_doc or {}).get("error") or "image_execution_failed")
+                self._record_backend_error(
+                    reason=err_reason,
+                    submitted=err_doc.get("submitted") if isinstance(err_doc, Mapping) else None,
+                    may_be_billed=err_doc.get("may_be_billed") if isinstance(err_doc, Mapping) else None,
+                    retryable=err_doc.get("retryable") if isinstance(err_doc, Mapping) else None,
+                )
+                return None, not self._allows_cross_provider_fallback(err_doc)
+
+            if operation == "edit" or primary is not None or extras:
+                edit_refs: list[dict[str, Any]] = []
+                if primary is not None:
+                    edit_refs.append(self._build_cep_v2_ref(primary, "edit_source"))
+                    for extra in extras:
+                        edit_refs.append(self._build_cep_v2_ref(extra, "reference"))
+                elif extras:
+                    edit_refs.append(self._build_cep_v2_ref(extras[0], "edit_source"))
+                    for extra in extras[1:]:
+                        edit_refs.append(self._build_cep_v2_ref(extra, "reference"))
+                if not edit_refs:
+                    self._record_backend_error(reason="missing_edit_source", submitted=False, may_be_billed=False, retryable=False)
+                    return None, True
+                got, err_doc = await _submit_and_collect("edit", edit_refs, include_ratio=True)
+                if got is not None:
+                    return got, True
+                err_reason = str((err_doc or {}).get("reason") or (err_doc or {}).get("error") or "image_execution_failed")
+                self._record_backend_error(
+                    reason=err_reason,
+                    submitted=err_doc.get("submitted") if isinstance(err_doc, Mapping) else None,
+                    may_be_billed=err_doc.get("may_be_billed") if isinstance(err_doc, Mapping) else None,
+                    retryable=err_doc.get("retryable") if isinstance(err_doc, Mapping) else None,
+                )
+                return None, not self._allows_cross_provider_fallback(err_doc)
+
+            got, err_doc = await _submit_and_collect("generate", [], include_ratio=True)
+            if got is not None:
+                return got, True
+            err_reason = str((err_doc or {}).get("reason") or (err_doc or {}).get("error") or "image_execution_failed")
+            self._record_backend_error(
+                reason=err_reason,
+                submitted=err_doc.get("submitted") if isinstance(err_doc, Mapping) else None,
+                may_be_billed=err_doc.get("may_be_billed") if isinstance(err_doc, Mapping) else None,
+                retryable=err_doc.get("retryable") if isinstance(err_doc, Mapping) else None,
+            )
+            return None, not self._allows_cross_provider_fallback(err_doc)
+        except (asyncio.TimeoutError, TimeoutError):
+            self._record_backend_error(reason="image_generation_timeout", submitted=True, may_be_billed=True, retryable=False)
+            diagnostics.logger.debug("CEP v2 submit_extension_image timed out")
+            return None, True
+        except Exception as exc:
+            self._record_backend_error(reason=type(exc).__name__, submitted=None, may_be_billed=None, retryable=False)
+            diagnostics.logger.debug("CEP v2 submit_extension_image failed: %s", type(exc).__name__)
+            return None, True
+
     async def _invoke_image_backend(
         self,
         prompt: str,
@@ -712,7 +1055,8 @@ class SceneArtBackendsMixin:
         pref = (provider_preference or ("" if cfg_pref == "auto" else cfg_pref)).strip().lower()
         clean_neg = _normalize_negative_prompt(negative_prompt)
         api = self._host_api_fn()
-        controller = getattr(api, "controller", None) if api is not None else None
+        cep_v2_grant = await asyncio.to_thread(self._cep_v2_image_grant, api, role_id=role_id)
+        controller = None if isinstance(api, ExtensionWindow) else (getattr(api, "controller", None) if api is not None else None)
         clamped_strength = max(0.25, min(0.90, float(strength)))
 
         # A failed or retired explicit choice must never transfer a private image elsewhere.
@@ -721,9 +1065,35 @@ class SceneArtBackendsMixin:
             order = [pref] if pref in order else []
 
         for bridge_id in order:
-            # --- Bridge 1: private_companion (explicit hooks -> native image extension -> qzone_life_images) ---
+            # --- Bridge 1: private_companion (CEP v2 ExtensionWindow -> explicit hooks -> native image extension -> qzone_life_images) ---
             if bridge_id == "private_companion":
                 stop_cross_fallback = False
+                # 1-cep. CEP v2 authorized ExtensionWindow / submit_extension_image primitive
+                if api is not None and cep_v2_grant is not None:
+                    got_cep, stop_cep = await self._invoke_cep_v2_extension_image(
+                        api,
+                        prompt=prompt,
+                        role_id=role_id,
+                        cache_key=cache_key,
+                        operation=operation,
+                        include_character=include_character,
+                        base_image=eff_base,
+                        mask_bytes=mask_bytes,
+                        structure_ref=structure_ref,
+                        reference_images=reference_images,
+                        aspect_ratio=aspect_ratio,
+                        negative_prompt=clean_neg,
+                    )
+                    if got_cep is not None:
+                        return got_cep
+                    if stop_cep:
+                        return None
+                    continue
+
+                if isinstance(api, ExtensionWindow):
+                    # ExtensionWindow without image.generate + artifacts.read grant MUST NOT probe legacy hooks/controller
+                    continue
+
                 # 1a. Explicit host methods (supports custom adapters & unit tests)
                 if api is not None:
                     hook_names = (
@@ -1136,6 +1506,15 @@ class SceneArtBackendsMixin:
                     got = SceneArtBackendsMixin._coerce_image_bytes(obj[key])
                     if got is not None:
                         return got
+            for key in ("b64_json", "content_b64", "base64"):
+                b64_val = obj.get(key)
+                if isinstance(b64_val, str) and b64_val.strip():
+                    try:
+                        raw = base64.b64decode(b64_val.strip(), validate=True)
+                        if 12 <= len(raw) <= MAX_PHOTO_UPLOAD_BYTES and detect_avatar_image_format(raw):
+                            return raw
+                    except Exception:
+                        pass
             for key in ("path", "file_path", "image_path", "data_url"):
                 if key in obj:
                     got = SceneArtBackendsMixin._coerce_image_bytes(obj[key])
@@ -1365,7 +1744,7 @@ class SceneArtBackendsMixin:
             world=world, presence=presence, place=target_place, scope_kind=eff_scope
         )
         api = self._host_api_fn()
-        controller = getattr(api, "controller", None) if api is not None else None
+        controller = None if isinstance(api, ExtensionWindow) else (getattr(api, "controller", None) if api is not None else None)
         appearance = self._read_role_appearance_hints(controller)
         today_outfit = self._read_today_outfit(controller)
         room_visual_details = self._read_current_room_visual_details(snap)

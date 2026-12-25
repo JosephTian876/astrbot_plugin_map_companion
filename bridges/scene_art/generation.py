@@ -19,6 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from .. import diagnostics
+from ..extension_window import ExtensionWindow
 from .common import *  # noqa: F401,F403
 from .common import (
     ArtVisionReviewGate,
@@ -275,7 +276,7 @@ class SceneArtGenerationMixin:
             base_bytes = base_found[0]
 
         api = self._host_api_fn()
-        controller = getattr(api, "controller", None) if api is not None else None
+        controller = None if isinstance(api, ExtensionWindow) else (getattr(api, "controller", None) if api is not None else None)
         appearance = self._read_role_appearance_hints(controller)
         today_outfit = self._read_today_outfit(controller)
         room_visual_details = self._read_current_room_visual_details(snap)
@@ -381,20 +382,47 @@ class SceneArtGenerationMixin:
                     **backend_extra,
                 )
             if generated is None:
+                err_reason = str(task_receipt.get("last_error_reason") or "").strip()
+                err_extra = {
+                    k: task_receipt[k]
+                    for k in ("submitted", "may_be_billed")
+                    if k in task_receipt
+                }
                 if eff_mode == "edit":
+                    msg = (
+                        f"当前生图后端未能完成「基于当前图微调」（{err_reason}），请稍后重试或检查编图后端配置。"
+                        if err_reason
+                        else "当前生图后端未能完成「基于当前图微调」，请检查编图后端配置，或切换为「按需求重绘（文生图）」。"
+                    )
                     return {
                         "ok": False,
                         "code": "edit_mode_failed",
+                        "reason": err_reason or "edit_mode_failed",
+                        **err_extra,
                         "mode": "edit",
                         "prompt_mode": eff_prompt_mode,
                         "llm_refine_status": refine_status,
                         "scene_art": self.get_scene_art_info(snap, include_data_url=False),
                         "capabilities": self.get_scene_art_capabilities(snap),
-                        "message": "当前生图后端未能完成「基于当前图微调」，请检查编图后端配置，或切换为「按需求重绘（文生图）」。",
+                        "message": msg,
+                    }
+                if err_reason and err_reason != "image_provider_unavailable":
+                    return {
+                        "ok": False,
+                        "code": "image_generation_failed",
+                        "reason": err_reason,
+                        **err_extra,
+                        "mode": eff_mode,
+                        "prompt_mode": eff_prompt_mode,
+                        "llm_refine_status": refine_status,
+                        "scene_art": self.get_scene_art_info(snap, include_data_url=False),
+                        "message": f"场景画作绘制未能完成（{err_reason}），请稍后重试或检查陪伴生图配置。",
                     }
                 return {
                     "ok": False,
                     "code": "image_backend_unavailable",
+                    "reason": err_reason or "image_backend_unavailable",
+                    **err_extra,
                     "mode": eff_mode,
                     "prompt_mode": eff_prompt_mode,
                     "llm_refine_status": refine_status,
@@ -1081,11 +1109,21 @@ class SceneArtGenerationMixin:
                 provider_preference=provider,
             )
             if generated is None:
+                err_reason = str(task_receipt.get("last_error_reason") or "").strip()
+                if err_reason and err_reason != "image_provider_unavailable":
+                    return {
+                        "ok": False,
+                        "code": "image_generation_failed",
+                        "reason": err_reason,
+                        "target": "indoor",
+                        "capabilities": self.get_studio_capabilities(role_id=rid),
+                        "message": f"室内精绘底图未能完成（{err_reason}），请稍后重试或检查陪伴生图配置。",
+                    }
                 return {
                     "ok": False,
                     "code": "image_backend_unavailable",
                     "target": "indoor",
-                    "capabilities": self.get_studio_capabilities(),
+                    "capabilities": self.get_studio_capabilities(role_id=rid),
                     "message": "当前未检测到已启用的生图后端。你可以在陪伴插件或插件设置中启用生图服务，或点击「自传底图」上传本地精绘平面图。",
                 }
 
@@ -1290,11 +1328,21 @@ class SceneArtGenerationMixin:
         finally:
             _IMAGE_TASK_RECEIPT.reset(receipt_token_vm)
         if generated is None:
+            err_reason = str(task_receipt_vm.get("last_error_reason") or "").strip()
+            if err_reason and err_reason != "image_provider_unavailable":
+                return {
+                    "ok": False,
+                    "code": "image_generation_failed",
+                    "reason": err_reason,
+                    "target": "vector",
+                    "capabilities": self.get_studio_capabilities(role_id=rid),
+                    "message": f"手绘地图底图未能完成（{err_reason}），请稍后重试或检查陪伴生图配置。",
+                }
             return {
                 "ok": False,
                 "code": "image_backend_unavailable",
                 "target": "vector",
-                "capabilities": self.get_studio_capabilities(),
+                "capabilities": self.get_studio_capabilities(role_id=rid),
                 "message": "当前未检测到已启用的生图后端。你可以在陪伴插件或插件设置中启用生图服务，或点击「自传底图」上传本地精绘地图。",
             }
 
@@ -1462,11 +1510,21 @@ class SceneArtGenerationMixin:
         finally:
             _IMAGE_TASK_RECEIPT.reset(receipt_token_ed)
         if generated is None:
+            err_reason = str(task_receipt_ed.get("last_error_reason") or "").strip()
+            if err_reason and err_reason != "image_provider_unavailable":
+                return {
+                    "ok": False,
+                    "code": "image_generation_failed",
+                    "reason": err_reason,
+                    "target": tgt,
+                    "capabilities": self.get_studio_capabilities(role_id=rid),
+                    "message": f"局部蒙版改图未能完成（{err_reason}），请稍后重试或检查陪伴生图配置。",
+                }
             return {
                 "ok": False,
                 "code": "image_backend_unavailable",
                 "target": tgt,
-                "capabilities": self.get_studio_capabilities(),
+                "capabilities": self.get_studio_capabilities(role_id=rid),
                 "message": "当前未检测到已启用的生图后端，无法执行局部蒙版改图。",
             }
 

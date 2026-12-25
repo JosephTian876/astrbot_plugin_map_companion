@@ -479,7 +479,7 @@ export function routeSseEventToApp(app, store, msg) {
 
   if (type === "art_job_updated" || type === "art_job_update") {
     const job = payload.job || (payload.job_id ? payload : null);
-    if (job) {
+    if (job && store.state.scope !== "group") {
       app?.artJobTracker?.handleWsJobEvent?.(job);
     }
     return;
@@ -573,6 +573,12 @@ export function routeSseEventToApp(app, store, msg) {
   if (type === "photo_pinned") {
     const pin = payload.pin || (payload.pin_id ? payload : null);
     if (pin) {
+      if (!pin.thumb_ref && !pin.data_url) {
+        if (store.state.scope !== "group" && store.accepts(payload)) {
+          void app?.refreshState?.({ silent: true });
+        }
+        return;
+      }
       app?._mergePhotoPins?.([pin]);
       if (app?.photoWall?.isOpen) {
         app.photoWall.render?.(store.state);
@@ -584,6 +590,12 @@ export function routeSseEventToApp(app, store, msg) {
   if (type === "photo_pin_updated") {
     const pin = payload.pin || (payload.pin_id ? payload : null);
     if (pin && pin.pin_id) {
+      if (!pin.thumb_ref && !pin.data_url && !pin.caption) {
+        if (store.state.scope !== "group" && store.accepts(payload)) {
+          void app?.refreshState?.({ silent: true });
+        }
+        return;
+      }
       const nextPins = (store.state.photo_pins || []).map((p) =>
         p && p.pin_id === pin.pin_id ? { ...p, ...pin } : p
       );

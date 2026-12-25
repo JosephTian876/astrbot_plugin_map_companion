@@ -217,3 +217,176 @@ test("W10 [5]: Scene zero-overlap & mobile Indoor museum-grade CSS/JS invariants
   assert.ok(mobUxJs.includes("fitBtn.hidden = isIdentity"), "[↺ 居中] must hide at 1x identity transform");
   assert.ok(mobUxJs.includes('"↺ 居中"'));
 });
+
+test("W10 [6]: ArtJobTracker NEVER emits fake success toast on stripped art_job_updated SSE & always fetches /api/art/jobs/{id}", async (t) => {
+  const { ArtJobTracker } = await importJs("art-job-tracker.js");
+  const { store } = await importJs("state-store.js");
+  const { apiClient } = await importJs("api-client.js");
+
+  store.applyBootstrap({
+    world: { world_id: "w_sse", role_id: "r_sse", mode: "real" },
+    places: [{ place_id: "p_sse", name: "维也纳客厅" }],
+    scene_snapshot: { place_id: "p_sse", place_name: "维也纳客厅" },
+    scene_art: { has_art: false },
+  });
+
+  const toasts = [];
+  const app = {
+    ui: { toast: (msg, level = "info") => toasts.push({ msg, level }) },
+    _refreshSceneSnapshot: async () => {},
+    _mergePhotoPins: () => {},
+    travelAlbum: { loadEntries: () => {} },
+  };
+  const tracker = new ArtJobTracker(app);
+  const fetchedIds = [];
+  const jobResponses = new Map([
+    [
+      "job_failed_1",
+      {
+        job: {
+          job_id: "job_failed_1",
+          kind: "scene_art",
+          status: "failed",
+          role_id: "r_sse",
+          world_id: "w_sse",
+          place_id: "p_sse",
+          error: "当前未检测到已启用的生图后端",
+          result: {},
+        },
+      },
+    ],
+    [
+      "job_no_art_2",
+      {
+        job: {
+          job_id: "job_no_art_2",
+          kind: "scene_art",
+          status: "completed",
+          role_id: "r_sse",
+          world_id: "w_sse",
+          place_id: "p_sse",
+          result: { scene_art: { has_art: false } },
+        },
+      },
+    ],
+    [
+      "job_ok_3",
+      {
+        job: {
+          job_id: "job_ok_3",
+          kind: "scene_art",
+          status: "completed",
+          role_id: "r_sse",
+          world_id: "w_sse",
+          place_id: "p_sse",
+          result: {
+            scene_art: {
+              has_art: true,
+              art_key: "art_live_ok",
+              cache_key: "sc_live_ok",
+              image_url: "./api/scene/art/art_live_ok?v=abc",
+            },
+          },
+        },
+      },
+    ],
+  ]);
+
+  t.mock.method(apiClient, "getArtJob", async (id) => {
+    fetchedIds.push(id);
+    return jobResponses.get(id) || { job: null };
+  });
+
+  try {
+    // 1) Stripped SSE with action="running" (missing status & kind) -> stays in-flight, NEVER finalizes or toasts!
+    tracker.handleWsJobEvent({ job_id: "job_run_0", action: "running", role_id: "r_sse", world_id: "w_sse" });
+    assert.equal(tracker._activeJobs.has("job_run_0"), true);
+    assert.equal(toasts.length, 0, "Running stripped SSE must NEVER emit any toast");
+
+    // 2) Direct _finalizeJob with missing/running status or unknown kind -> strictly ignored!
+    await tracker._finalizeJob({ job_id: "job_undef", action: "running", role_id: "r_sse", world_id: "w_sse" });
+    await tracker._finalizeJob({ job_id: "job_unknown_kind", status: "completed", role_id: "r_sse", world_id: "w_sse" });
+    assert.equal(toasts.length, 0, "Undefined status or unknown kind must NEVER fall through into backdrop success toast");
+
+    // 3) Stripped SSE with action="failed" (missing status/kind/error) -> queries authoritative /api/art/jobs/{id} & shows honest warn toast!
+    tracker.handleWsJobEvent({ job_id: "job_failed_1", action: "failed", role_id: "r_sse", world_id: "w_sse" });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(fetchedIds.includes("job_failed_1"), "Must call queryJob() for stripped failed SSE");
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].level, "warn");
+    assert.ok(toasts[0].msg.includes("生图后端"), `Expected honest error toast, got: ${toasts[0].msg}`);
+    assert.equal(toasts[0].msg.includes("绘制完成"), false);
+    assert.equal(toasts[0].msg.includes("精绘底图"), false);
+
+    // 4) Completed scene_art without actual rendered art -> honest retry warning toast (NEVER fake success!)
+    tracker.handleWsJobEvent({ job_id: "job_no_art_2", kind: "scene_art", status: "completed", action: "completed", role_id: "r_sse", world_id: "w_sse" });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(fetchedIds.includes("job_no_art_2"));
+    assert.equal(toasts.length, 2);
+    assert.equal(toasts[1].level, "warn");
+    assert.equal(toasts[1].msg.includes("已绘制完成"), false);
+
+    // 5) Completed scene_art WITH real image -> applies scene_art and emits honest success toast!
+    tracker.handleWsJobEvent({ job_id: "job_ok_3", kind: "scene_art", status: "completed", action: "completed", role_id: "r_sse", world_id: "w_sse" });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(fetchedIds.includes("job_ok_3"));
+    assert.equal(toasts.length, 3);
+    assert.ok(toasts[2].msg.includes("此刻实景画作已绘制完成"), `Expected scene art completion toast, got: ${toasts[2].msg}`);
+    assert.equal(store.state.scene_art?.has_art, true);
+  } finally {
+    tracker.destroy();
+  }
+});
+
+test("W10 [7]: Stripped photo_pinned / photo_pin_updated SSE triggers silent refreshState & scene toast clears #scene-arc-ribbon-bar", async () => {
+  const { routeSseEventToApp } = await importJs("sse-sync-client.js");
+  const { store } = await importJs("state-store.js");
+
+  store.applyBootstrap({
+    world: { world_id: "w_pin", role_id: "r_pin", mode: "real" },
+    places: [{ place_id: "p_pin", name: "花园" }],
+    scene_snapshot: { place_id: "p_pin", place_name: "花园" },
+  });
+
+  let refreshCount = 0;
+  let mergedCount = 0;
+  const app = {
+    refreshState: async () => { refreshCount += 1; },
+    _mergePhotoPins: () => { mergedCount += 1; },
+    photoWall: { isOpen: false, render: () => {} },
+  };
+
+  // Stripped photo_pinned notice (lacking thumb_ref & data_url) -> refreshes state live!
+  routeSseEventToApp(app, store, {
+    type: "photo_pinned",
+    data: { pin_id: "pin_1", role_id: "r_pin", world_id: "w_pin", action: "photo_pinned" },
+  });
+  assert.equal(refreshCount, 1);
+  assert.equal(mergedCount, 0);
+
+  // Stripped photo_pin_updated notice (lacking thumb_ref, data_url & caption) -> refreshes state live!
+  routeSseEventToApp(app, store, {
+    type: "photo_pin_updated",
+    data: { pin_id: "pin_1", role_id: "r_pin", world_id: "w_pin", action: "photo_pin_updated" },
+  });
+  assert.equal(refreshCount, 2);
+
+  // Full photo_pinned payload merges directly without redundant refresh
+  routeSseEventToApp(app, store, {
+    type: "photo_pinned",
+    data: { pin: { pin_id: "pin_2", thumb_ref: "./api/photos/image/ph_2", role_id: "r_pin", world_id: "w_pin" } },
+  });
+  assert.equal(refreshCount, 2);
+  assert.equal(mergedCount, 1);
+
+  // Toast clearance CSS rule above #scene-arc-ribbon-bar verified (0 #hex)
+  const mobileCss = readText(path.join(CSS_DIR, "mobile-responsive.css"));
+  assert.match(
+    mobileCss,
+    /:root\.mc-mobile-ui\[data-active-view="scene"\]:has\(#scene-arc-ribbon-bar:not\(\[hidden\]\)\)\s+\.mc-toast-stack\s*\{[^}]*top:\s*calc\(var\(--mc-m-topbar-h,\s*52px\)\s*\+\s*88px\s*\+\s*env\(safe-area-inset-top,\s*0px\)\);/s
+  );
+  assert.match(
+    mobileCss,
+    /:root\[data-embed="android"\]\[data-active-view="scene"\]:has\(#scene-arc-ribbon-bar:not\(\[hidden\]\)\)\s+\.mc-toast-stack\s*\{[^}]*top:\s*calc\(88px\s*\+\s*env\(safe-area-inset-top,\s*0px\)\);/s
+  );
+});

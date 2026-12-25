@@ -2157,6 +2157,16 @@
   bottom: auto;
 }
 
+:root.mc-mobile-ui[data-active-view="scene"]:has(#scene-arc-ribbon-bar:not([hidden])) .mc-toast-stack {
+  top: calc(var(--mc-m-topbar-h, 52px) + 88px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+}
+
+:root[data-embed="android"][data-active-view="scene"]:has(#scene-arc-ribbon-bar:not([hidden])) .mc-toast-stack {
+  top: calc(88px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+}
+
 :root.mc-mobile-ui .mc-mobile-living-schedule,
 :root[data-embed="android"] .mc-mobile-living-schedule,
 :root.mc-mobile-ui .mc-mobile-story-arc,

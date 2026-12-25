@@ -20,6 +20,7 @@ from typing import Any
 from uuid import uuid4
 
 from .. import diagnostics
+from ..extension_window import ExtensionWindow
 from .common import *  # noqa: F401,F403
 from .common import (
     ArtVisionReviewGate,
@@ -669,6 +670,7 @@ class SceneArtProvidersMixin:
         api = self._host_api_fn()
         if api is None:
             return "", ""
+        cep_v2_grant = self._cep_v2_image_grant(api)
 
         def _clean(val: Any) -> str:
             s = str(val or "").strip()
@@ -716,7 +718,7 @@ class SceneArtProvidersMixin:
                     pass
 
         # 2. Native image extension service config (secret-free keys only!)
-        controller = getattr(api, "controller", None)
+        controller = None if isinstance(api, ExtensionWindow) else getattr(api, "controller", None)
         if controller is not None and (not backend or not model):
             native_ext = getattr(controller, "native_extensions", None)
             svc_getter = getattr(native_ext, "service", None) if native_ext is not None else None
@@ -754,6 +756,9 @@ class SceneArtProvidersMixin:
                                 model = _clean(val)
                 except Exception:
                     pass
+
+        if not backend and cep_v2_grant is not None:
+            backend = "cep_v2"
 
         return backend, model
 
@@ -1162,11 +1167,35 @@ class SceneArtProvidersMixin:
         )
         return str(res.get("refined") or ""), bool(res.get("used_llm"))
 
-    def get_studio_capabilities(self) -> dict[str, Any]:
+    def _cep_v2_image_grant(self, api: Any, *, role_id: str = "") -> dict[str, Any] | None:
+        """Return the active CEP v2 grant when ``api`` exposes image generation + artifact reading."""
+        if api is None:
+            return None
+        has_image_methods = (
+            callable(getattr(api, "submit_extension_image", None))
+            and callable(getattr(api, "get_extension_image_status", None))
+            and callable(getattr(api, "read_extension_artifact", None))
+        )
+        if not has_image_methods:
+            return None
+        if isinstance(api, ExtensionWindow):
+            if not api.registered or not api.is_active():
+                return None
+            grant = api.target(role_id=str(role_id or "").strip())
+            if not isinstance(grant, Mapping) or grant.get("ok") is not True:
+                return None
+            caps = set(grant.get("capabilities") or ())
+            if not {"image.generate", "artifacts.read"} <= caps:
+                return None
+            return dict(grant)
+        return {"ok": True, "capabilities": ("artifacts.read", "image.generate"), "duck_typed": True}
+
+    def get_studio_capabilities(self, *, role_id: str = "") -> dict[str, Any]:
         """Return the available image services and their advertised capabilities."""
         providers: list[dict[str, Any]] = []
         api = self._host_api_fn()
-        controller = getattr(api, "controller", None) if api is not None else None
+        has_cep_v2_image = self._cep_v2_image_grant(api, role_id=role_id) is not None
+        controller = None if isinstance(api, ExtensionWindow) else (getattr(api, "controller", None) if api is not None else None)
         session = (
             (getattr(controller, "session", None) or getattr(controller, "last_session", None))
             if controller is not None
@@ -1185,6 +1214,7 @@ class SceneArtProvidersMixin:
         has_life_images = bool(app is not None and callable(getattr(getattr(app, "qzone_life_images", None), "generate", None)))
         has_host_hook = bool(
             api is not None
+            and not isinstance(api, ExtensionWindow)
             and any(
                 callable(getattr(api, m, None))
                 for m in ("generate_world_scene_image", "generate_scene_image", "edit_world_image")
@@ -1192,6 +1222,7 @@ class SceneArtProvidersMixin:
         )
         has_host_edit_hook = bool(
             api is not None
+            and not isinstance(api, ExtensionWindow)
             and (
                 callable(getattr(api, "edit_world_image", None))
                 or any(
@@ -1202,14 +1233,15 @@ class SceneArtProvidersMixin:
         )
         has_host_multi_ref_hook = bool(
             api is not None
+            and not isinstance(api, ExtensionWindow)
             and any(
                 self._callable_supports_multi_refs(getattr(api, m, None))
                 for m in ("edit_world_image", "generate_world_scene_image", "generate_scene_image")
             )
         )
-        if has_native_image or has_life_images or has_host_hook:
-            pc_supports_edit = bool(has_native_image or has_host_edit_hook)
-            pc_multi_refs = bool(has_native_image or has_host_multi_ref_hook)
+        if has_cep_v2_image or has_native_image or has_life_images or has_host_hook:
+            pc_supports_edit = bool(has_cep_v2_image or has_native_image or has_host_edit_hook)
+            pc_multi_refs = bool(has_cep_v2_image or has_native_image or has_host_multi_ref_hook)
             pc_max_refs = MAX_REFERENCE_IMAGES if pc_multi_refs else (1 if pc_supports_edit else 0)
             pc_max_style_with_base = MAX_REFERENCE_IMAGES if pc_multi_refs else 0
             providers.append(
@@ -1256,7 +1288,12 @@ class SceneArtProvidersMixin:
         snapshot: SceneSnapshot | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Expose scene artwork generation, edit-mode & LLM prompt refinement capabilities."""
-        caps = self.get_studio_capabilities()
+        snap_role_id = ""
+        if snapshot is not None:
+            snap_role_id = str(
+                snapshot.role_id if isinstance(snapshot, SceneSnapshot) else snapshot.get("role_id") or ""
+            ).strip()
+        caps = self.get_studio_capabilities(role_id=snap_role_id)
         providers = list(caps.get("providers") or [])
         edit_providers = [p for p in providers if p.get("supports_edit")]
         edit_supported = bool(edit_providers)
@@ -1295,9 +1332,9 @@ class SceneArtProvidersMixin:
             "supported_prompt_modes": list(SUPPORTED_PROMPT_MODES),
         }
 
-    def get_backend_availability(self) -> tuple[bool, str]:
+    def get_backend_availability(self, *, role_id: str = "") -> tuple[bool, str]:
         """Inspect whether a real image generation backend is currently available."""
-        caps = self.get_studio_capabilities()
+        caps = self.get_studio_capabilities(role_id=role_id)
         return bool(caps["available"]), str(caps["default_label"])
 
     def get_scene_art_info(
@@ -1308,7 +1345,7 @@ class SceneArtProvidersMixin:
     ) -> dict[str, Any]:
         sig_parts = _extract_scene_signature_parts(snapshot)
         cache_key = self._scene_file_key(sig_parts)
-        backend_avail, backend_label = self.get_backend_availability()
+        backend_avail, backend_label = self.get_backend_availability(role_id=sig_parts["role_id"])
         loaded = self._read_image_by_key(self.scene_art_dir, cache_key)
         if loaded is None:
             return {

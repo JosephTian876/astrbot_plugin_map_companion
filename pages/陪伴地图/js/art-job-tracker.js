@@ -48,6 +48,14 @@ function jobBelongsToTarget(job, target = store.target) {
   return true;
 }
 
+function normalizeJobStatus(job) {
+  const raw = String(job?.status || job?.action || "").trim().toLowerCase();
+  if (raw === "running" || raw === "queued" || raw === "completed" || raw === "failed") {
+    return raw;
+  }
+  return "";
+}
+
 export class ArtJobTracker {
   constructor(app, { onBackdropReady } = {}) {
     this.app = app;
@@ -56,6 +64,7 @@ export class ArtJobTracker {
     this._pendingSubmissions = new Map(); // token -> { kind, target }
     this._finalizedIds = new Set();
     this._finalizingIds = new Set();
+    this._queryingIds = new Set();
     this._nextSubToken = 0;
     this._pollTimer = null;
     this._polling = false;
@@ -166,40 +175,66 @@ export class ArtJobTracker {
 
   handleWsJobEvent(job) {
     if (this._destroyed || !job || !job.job_id) return;
-    if (job.status === "running" || job.status === "queued") {
-      if (!jobBelongsToTarget(job)) return;
-      const existing = this._activeJobs.get(job.job_id);
-      this._activeJobs.set(job.job_id, existing ? { ...existing, ...job } : job);
+    const status = normalizeJobStatus(job);
+    const tracked = this._activeJobs.get(job.job_id);
+    const merged = tracked ? { ...tracked, ...job } : { ...job };
+    if (status && !merged.status) merged.status = status;
+
+    if (status === "running" || status === "queued") {
+      if (!jobBelongsToTarget(merged)) return;
+      this._activeJobs.set(job.job_id, merged);
       this._syncGeneratingFlags();
       this._ensurePolling();
       return;
     }
+
     if (this._finalizedIds.has(job.job_id) || this._finalizingIds.has(job.job_id)) return;
-    const tracked = this._activeJobs.get(job.job_id);
-    if (tracked || !readSeenJobs().has(job.job_id)) {
-      this._activeJobs.delete(job.job_id);
-      this._syncGeneratingFlags();
-      this._finalizeJob(tracked ? { ...tracked, ...job } : job, { fromReload: false });
+    if (!jobBelongsToTarget(merged)) return;
+
+    // Stripped SSE notices omit authoritative result/error (and may omit status/kind).
+    // Always fetch the authoritative /api/art/jobs/{job_id} record before finalizing!
+    if (status === "completed" || status === "failed" || !job.status || !job.kind || (!job.result && !job.error)) {
+      if (!tracked && readSeenJobs().has(job.job_id)) return;
+      void this.queryJob(job.job_id, {
+        role_id: merged.role_id,
+        world_id: merged.world_id,
+      }).catch(() => {});
     }
   }
 
-  async queryJob(jobId) {
+  async queryJob(jobId, targetOverride = null) {
     if (this._destroyed || !jobId) return null;
-    const target = store.target;
-    const data = await apiClient.getArtJob(jobId, { data: apiClient.isDashboardHost ? 1 : 0, ...target });
-    if (this._destroyed) return null;
-    const job = data?.job || null;
-    if (job) {
-      if (job.status === "running" || job.status === "queued") {
-        this._activeJobs.set(jobId, job);
-        this._ensurePolling();
-      } else {
-        this._activeJobs.delete(jobId);
-        await this._finalizeJob(job, { fromReload: false });
+    if (this._queryingIds.has(jobId)) return null;
+    this._queryingIds.add(jobId);
+    try {
+      const tracked = this._activeJobs.get(jobId);
+      const target = store.target;
+      const queryParams = {
+        data: apiClient.isDashboardHost ? 1 : 0,
+        ...target,
+        ...(tracked?.role_id ? { role_id: tracked.role_id } : {}),
+        ...(tracked?.world_id ? { world_id: tracked.world_id } : {}),
+        ...(targetOverride?.role_id ? { role_id: targetOverride.role_id } : {}),
+        ...(targetOverride?.world_id ? { world_id: targetOverride.world_id } : {}),
+      };
+      const data = await apiClient.getArtJob(jobId, queryParams);
+      if (this._destroyed) return null;
+      const job = data?.job || null;
+      if (job) {
+        if (job.status === "running" || job.status === "queued") {
+          this._activeJobs.set(jobId, tracked ? { ...tracked, ...job } : job);
+          this._ensurePolling();
+        } else if (job.status === "completed" || job.status === "failed") {
+          this._activeJobs.delete(jobId);
+          await this._finalizeJob(job, { fromReload: false });
+        }
+        this._syncGeneratingFlags();
+        this._stopPollingIfIdle();
       }
-      this._syncGeneratingFlags();
+      return job;
+    } finally {
+      this._queryingIds.delete(jobId);
     }
-    return job;
   }
 
   _ensurePolling() {
@@ -238,7 +273,7 @@ export class ArtJobTracker {
           }
           if (job.status === "running" || job.status === "queued") {
             this._activeJobs.set(jobId, tracked ? { ...tracked, ...job } : job);
-          } else {
+          } else if (job.status === "completed" || job.status === "failed") {
             this._activeJobs.delete(jobId);
             await this._finalizeJob(tracked ? { ...tracked, ...job } : job, { fromReload: false });
           }
@@ -255,6 +290,7 @@ export class ArtJobTracker {
 
   async _finalizeJob(job, { fromReload = false } = {}) {
     if (this._destroyed || !job || !job.job_id) return;
+    if (job.status !== "completed" && job.status !== "failed") return;
     if (this._finalizedIds.has(job.job_id) || this._finalizingIds.has(job.job_id)) return;
     this._finalizingIds.add(job.job_id);
     try {
@@ -262,7 +298,7 @@ export class ArtJobTracker {
       this._finalizedIds.add(job.job_id);
       const targetAtStart = store.target;
       const inCurrentTarget = jobBelongsToTarget(job, targetAtStart);
-      const res = job.result || {};
+      const res = job.result && typeof job.result === "object" ? job.result : {};
       if (job.status === "failed") {
         if (!fromReload && inCurrentTarget) {
           if (
@@ -271,7 +307,11 @@ export class ArtJobTracker {
           ) {
             this.app.customSceneArt?.showActionableWarning?.(res);
           }
-          this.app.ui?.toast(res.llm_refine_warning || job.error || job.message || "后台绘制未能完成，请检查生图后端配置。", "warn", 5200);
+          this.app.ui?.toast(
+            res.llm_refine_warning || job.error || job.message || "绘制失败，请稍后重试",
+            "warn",
+            5200
+          );
         }
         return;
       }
@@ -301,6 +341,18 @@ export class ArtJobTracker {
         await this.app._refreshSceneSnapshot?.();
         if (this._destroyed || store.target !== targetAtStart) return;
         this.app.travelAlbum?.loadEntries?.({ silent: true });
+        const hasRenderedArt = Boolean(
+          (art && art.has_art && (art.image_url || art.immutable_image_url || art.data_url || art.art_url || art.art_key || art.cache_key)) ||
+          store.state.resolvedSceneArtSrc ||
+          (store.state.scene_art?.has_art && (store.state.scene_art?.image_url || store.state.scene_art?.data_url || store.state.scene_art?.art_url)) ||
+          store.state.scene_snapshot?.backdrop_url
+        );
+        if (!hasRenderedArt) {
+          if (!fromReload) {
+            this.app.ui?.toast(res.message || "场景画作暂未成功载入，请稍后刷新或重试绘制。", "warn", 4800);
+          }
+          return;
+        }
         const albumTag = res.companion_album?.recorded
           ? "（已收录进陪伴「产出图库」）"
           : res.save_to_companion_album === false
@@ -314,7 +366,8 @@ export class ArtJobTracker {
         return;
       }
 
-      // Indoor / Vector / Mask-edit backdrop completion: scope-checked handoff to studio
+      // Indoor / Vector / Mask-edit backdrop completion: require explicit backdrop_* kind!
+      if (typeof job.kind !== "string" || !job.kind.startsWith("backdrop_")) return;
       if (!inCurrentTarget) return;
       try {
         const fresh = await apiClient.bootstrap({ scope: targetAtStart.scope, role_id: targetAtStart.role_id });
@@ -347,5 +400,6 @@ export class ArtJobTracker {
     }
     this._activeJobs.clear();
     this._pendingSubmissions.clear();
+    this._queryingIds.clear();
   }
 }
