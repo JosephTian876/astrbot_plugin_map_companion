@@ -893,7 +893,7 @@ async function verifiedLoopback(store, apiClient, target) {
   if (target.scope !== "private" || !scope || store.state.renderTier === "text") return "";
   let base = apiClient.directLoopbackBase;
   if (!base) {
-    const { probeDirectLoopbackBase } = await import("./map-tile-transport.js?v=1.3.0");
+    const { probeDirectLoopbackBase } = await import("./map-tile-transport.js?v=1.3.1");
     base = await probeDirectLoopbackBase({
       standalonePort: store.state.standalone_port ?? store.state.config?.standalone_port,
       standaloneEnabled: (store.state.standalone_enabled ?? store.state.config?.standalone_enabled) !== false,

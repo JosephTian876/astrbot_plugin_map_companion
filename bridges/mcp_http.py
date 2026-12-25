@@ -24,7 +24,7 @@ from . import diagnostics
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_NAME = "astrbot-map-companion"
-MCP_SERVER_VERSION = "1.3.0"
+MCP_SERVER_VERSION = "1.3.1"
 
 # Canonical 3 high-cohesion domain tools exposed over external MCP (sorted alphabetically for deterministic caching)
 MCP_CORE_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (

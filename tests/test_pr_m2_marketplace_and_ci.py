@@ -164,3 +164,8 @@ def test_ci_manifest_guard_passes_when_merged_and_blocks_drift(tmp_path: Path) -
     res_cat = _run_ci_script(script, cat_drift)
     assert res_cat.returncode != 0
     assert "Non-standard marketplace category" in res_cat.stderr
+
+    # 5. Real repository root (including content-hashed dist/bundle-manifest.json & index.html) -> 100% green!
+    res_repo = _run_ci_script(script, PLUGIN_ROOT)
+    assert res_repo.returncode == 0, f"CI guard failed on real repo:\n{res_repo.stderr}\n{res_repo.stdout}"
+    assert f"Marketplace manifest OK: v{cur_ver}" in res_repo.stdout

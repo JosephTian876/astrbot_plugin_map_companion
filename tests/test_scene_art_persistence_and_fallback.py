@@ -48,8 +48,8 @@ def _make_service_and_bridge(tmp_path: Path) -> tuple[MapCompanionService, Scene
         config={
             "enabled": True,
             "default_preset": "modern_apartment",
-            "default_role_id": "kazusa",
-            "default_role_name": "冬马",
+            "default_role_id": "companion_a",
+            "default_role_name": "林海晴",
         },
     )
     bridge = SceneArtBridge(svc, plugin=SimpleNamespace(name="astrbot_plugin_map_companion"))
@@ -72,7 +72,7 @@ async def test_get_scene_art_data_url_by_art_key_preserves_canonical_cache_key(t
             return _make_png((80, 140, 210)), "fake_backend"
 
         with patch.object(bridge, "_invoke_image_backend", side_effect=_fake_gen):
-            res = await bridge.generate_scene_art(role_id="kazusa", force=True)
+            res = await bridge.generate_scene_art(role_id="companion_a", force=True)
 
         assert res["ok"] is True
         art = res["scene_art"]
@@ -82,7 +82,7 @@ async def test_get_scene_art_data_url_by_art_key_preserves_canonical_cache_key(t
         assert canonical_cache_key.startswith("sc_")
         assert art_key != canonical_cache_key
 
-        rid, world, _, _ = svc.resolve_active_context("kazusa")
+        rid, world, _, _ = svc.resolve_active_context("companion_a")
         loaded_by_art = bridge.get_scene_art_data_url(art_key, role_id=rid, world_id=world.world_id)
         assert loaded_by_art is not None
         assert loaded_by_art["requested_key"] == art_key
@@ -107,36 +107,36 @@ async def test_get_scene_art_data_url_by_art_key_preserves_canonical_cache_key(t
 # ---------------------------------------------------------------------------
 def test_indoor_cache_key_ignores_weather_flip_while_outdoor_and_transit_preserve_it() -> None:
     k_in_cloudy = _scene_cache_key(
-        "kazusa", "vienna:apartment", "morning", "partly_cloudy",
+        "companion_a", "harbor:apartment", "morning", "partly_cloudy",
         room_id="bedroom", mood_label="暖意", indoor_or_outdoor="indoor",
     )
     k_in_rain = _scene_cache_key(
-        "kazusa", "vienna:apartment", "morning", "rain_light",
+        "companion_a", "harbor:apartment", "morning", "rain_light",
         room_id="bedroom", mood_label="暖意", indoor_or_outdoor="indoor",
     )
     k_in_clear = _scene_cache_key(
-        "kazusa", "vienna:apartment", "morning", "clear",
+        "companion_a", "harbor:apartment", "morning", "clear",
         room_id="bedroom", mood_label="暖意", indoor_or_outdoor="indoor",
     )
     assert k_in_cloudy == k_in_rain == k_in_clear, "Indoor room cache key must ignore exterior weather flip"
 
     k_out_cloudy = _scene_cache_key(
-        "kazusa", "vienna:park", "morning", "partly_cloudy",
+        "companion_a", "harbor:park", "morning", "partly_cloudy",
         mood_label="暖意", indoor_or_outdoor="outdoor",
     )
     k_out_rain = _scene_cache_key(
-        "kazusa", "vienna:park", "morning", "rain_light",
+        "companion_a", "harbor:park", "morning", "rain_light",
         mood_label="暖意", indoor_or_outdoor="outdoor",
     )
     assert k_out_cloudy != k_out_rain, "Outdoor scene cache key must still reflect weather change"
 
     k_tr_cloudy = _scene_cache_key(
-        "kazusa", "vienna:apartment", "morning", "partly_cloudy",
-        transit_bucket="transit:walk:en_route:vienna:park", indoor_or_outdoor="indoor",
+        "companion_a", "harbor:apartment", "morning", "partly_cloudy",
+        transit_bucket="transit:walk:en_route:harbor:park", indoor_or_outdoor="indoor",
     )
     k_tr_rain = _scene_cache_key(
-        "kazusa", "vienna:apartment", "morning", "rain_light",
-        transit_bucket="transit:walk:en_route:vienna:park", indoor_or_outdoor="indoor",
+        "companion_a", "harbor:apartment", "morning", "rain_light",
+        transit_bucket="transit:walk:en_route:harbor:park", indoor_or_outdoor="indoor",
     )
     assert k_tr_cloudy != k_tr_rain, "Commuting scene cache key must remain weather-sensitive"
 
@@ -148,7 +148,7 @@ def test_indoor_cache_key_ignores_weather_flip_while_outdoor_and_transit_preserv
 async def test_inflight_mood_drift_aliases_live_cache_key_at_save_time(tmp_path: Path) -> None:
     svc, bridge = _make_service_and_bridge(tmp_path)
     try:
-        rid, world, presence, place = svc.resolve_active_context("kazusa")
+        rid, world, presence, place = svc.resolve_active_context("companion_a")
         initial_snap = await svc._build_snapshot_async(world=world, presence=presence, place=place)
         start_key = bridge._scene_file_key(_extract_scene_signature_parts(initial_snap))
 
@@ -185,7 +185,7 @@ async def test_inflight_mood_drift_aliases_live_cache_key_at_save_time(tmp_path:
 async def test_get_scene_art_info_room_and_place_fallback_with_strict_isolation(tmp_path: Path) -> None:
     svc, bridge = _make_service_and_bridge(tmp_path)
     try:
-        rid, world, presence, place = svc.resolve_active_context("kazusa")
+        rid, world, presence, place = svc.resolve_active_context("companion_a")
         indoor = svc.storage.get_indoor_space(place.indoor_space_id)
         assert indoor is not None and len(indoor.rooms) >= 2
         room_a = indoor.rooms[0].room_id
@@ -248,7 +248,7 @@ async def test_get_scene_art_info_room_and_place_fallback_with_strict_isolation(
         assert miss_commute["has_art"] is False
         assert miss_commute["matched_reason"] == "miss"
 
-        # (f) Different role_id MUST NOT see kazusa's art!
+        # (f) Different role_id MUST NOT see companion_a's art!
         other_role_snap = replace(snap_now, role_id="other_role")
         miss_role = bridge.get_scene_art_info(other_role_snap)
         assert miss_role["has_art"] is False
@@ -282,8 +282,8 @@ async def test_hydrate_job_result_forwards_role_and_world_scope(tmp_path: Path) 
                     "job_id": "j1",
                     "kind": "scene_art",
                     "status": "completed",
-                    "role_id": "kazusa",
-                    "world_id": "w_vienna",
+                    "role_id": "companion_a",
+                    "world_id": "w_harbor",
                     "result": {"scene_art": {"has_art": True, "art_key": "art_1", "cache_key": "sc_1"}},
                 },
                 include_data_url=True,
@@ -293,8 +293,8 @@ async def test_hydrate_job_result_forwards_role_and_world_scope(tmp_path: Path) 
                     "job_id": "j2",
                     "kind": "backdrop_indoor",
                     "status": "completed",
-                    "role_id": "kazusa",
-                    "world_id": "w_vienna",
+                    "role_id": "companion_a",
+                    "world_id": "w_harbor",
                     "result": {"art_key": "ma_1"},
                 },
                 include_data_url=True,
@@ -302,8 +302,8 @@ async def test_hydrate_job_result_forwards_role_and_world_scope(tmp_path: Path) 
 
         assert out_scene["result"]["scene_art"]["data_url"] == "data:image/png;base64,SCENE_OK"
         assert out_map["result"]["data_url"] == "data:image/png;base64,MAP_OK"
-        assert scene_calls == [("art_1", {"role_id": "kazusa", "world_id": "w_vienna"})]
-        assert map_calls == [("ma_1", {"role_id": "kazusa", "world_id": "w_vienna"})]
+        assert scene_calls == [("art_1", {"role_id": "companion_a", "world_id": "w_harbor"})]
+        assert map_calls == [("ma_1", {"role_id": "companion_a", "world_id": "w_harbor"})]
     finally:
         await bridge.shutdown_art_jobs()
         svc.close()

@@ -35,7 +35,7 @@ let _sheetsLoadAttempts = 0;
 function loadMobileSheetsRenderer() {
   if (!_sheetsRendererPromise) {
     const attempt = _sheetsLoadAttempts++;
-    const src = "./mobile-sheets-renderer.js?v=1.3.0" + (attempt ? "&retry=" + attempt : "");
+    const src = "./mobile-sheets-renderer.js?v=1.3.1" + (attempt ? "&retry=" + attempt : "");
     _sheetsRendererPromise = import(src).catch((err) => {
       _sheetsRendererPromise = null;
       throw err;
@@ -48,8 +48,8 @@ let _mapHudPromise = null;
 function loadMobileMapHud(retry = false) {
   if (!_mapHudPromise) {
     const pending = retry
-      ? import("./mobile-map-hud.js?v=1.3.0&retry=1")
-      : import("./mobile-map-hud.js?v=1.3.0");
+      ? import("./mobile-map-hud.js?v=1.3.1&retry=1")
+      : import("./mobile-map-hud.js?v=1.3.1");
     _mapHudPromise = pending.catch((err) => {
       _mapHudPromise = null;
       throw err;

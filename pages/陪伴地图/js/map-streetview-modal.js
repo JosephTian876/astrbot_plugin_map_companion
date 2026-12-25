@@ -675,7 +675,7 @@ export function openStreetViewModal(
         return;
       }
     } catch (_) {}
-    void toggleQuickChat(qcSlot, quickChatBtn, () => import("./quick-chat-composer.js?v=1.3.0"), {
+    void toggleQuickChat(qcSlot, quickChatBtn, () => import("./quick-chat-composer.js?v=1.3.1"), {
       context: ctx,
       getContext: buildStreetViewChatContext,
       apiClient: apiClient || undefined,

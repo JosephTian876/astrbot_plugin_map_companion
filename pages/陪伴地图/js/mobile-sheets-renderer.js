@@ -356,7 +356,7 @@ function renderToolsSheet(ctx, titleEl, bodyEl) {
         ctx.closeSheet();
         const worldLayer = document.getElementById("map-layer-world");
         if (worldLayer && !isCustom) {
-          import("./map-earth-tools.js?v=1.3.0")
+          import("./map-earth-tools.js?v=1.3.1")
             .then((m) => m?.openShortcutsModal?.(worldLayer, { onReplayTour: () => ctx.app?.replayOnboardingTour?.() }))
             .catch(() => ctx.app?.replayOnboardingTour?.());
         } else ctx.app?.replayOnboardingTour?.();
@@ -433,7 +433,7 @@ function renderOverflowSheet(ctx, titleEl, bodyEl) {
       ctx.closeSheet();
       if (id === "linkage-diag") {
         const anchor = document.getElementById("btn-mobile-overflow") || document.getElementById("btn-brand-icon");
-        void import("./linkage-diagnostics.js?v=1.3.0").then((m) =>
+        void import("./linkage-diagnostics.js?v=1.3.1").then((m) =>
           m.openLinkageDiagnosticPopover(anchor, ctx.getState?.() || store.state || {}, {
             onNavigateCottage: () => ctx.app?.openCottageAuthorization?.(),
             onSyncNow: () => ctx.app?.syncCompanionLinkageNow?.(),

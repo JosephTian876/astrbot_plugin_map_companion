@@ -268,7 +268,7 @@ export async function switchWorld(app, id, { preset = false } = {}) {
       throw new Error("世界已变化，请重新载入。");
     }
     app.ui.toast("已切换至「" + world.name + "」。");
-    const { hydratePhotoPins } = await import("./photo-pin-hydrator.js?v=1.3.0");
+    const { hydratePhotoPins } = await import("./photo-pin-hydrator.js?v=1.3.1");
     await Promise.all([app._hydrateSceneArt(false), app.hydrateWorldBackdrops(), hydratePhotoPins(apiClient, store)]);
     return true;
   } catch (error) {

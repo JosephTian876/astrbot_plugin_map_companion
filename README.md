@@ -2,12 +2,12 @@
 
 > **让任意 AI 伙伴真真实实活在一个有距离、有天气、有光阴、有小家的世界里。**
 >
-> [![Version](https://img.shields.io/badge/version-1.3.0-c67a52.svg)](RELEASE_NOTES.md)
+> [![Version](https://img.shields.io/badge/version-1.3.1-c67a52.svg)](RELEASE_NOTES.md)
 > [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-4f7c66.svg)](LICENSE)
 > [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.24.2%20%7C%204.29%20%7C%204.30%2B-5b6e8a.svg)](https://github.com/AstrBotDevs/AstrBot)
 > [![Zero Hard Deps](https://img.shields.io/badge/Ecosystem-Tier--0%20%2B%20CEP%20v2-8a6b4f.svg)](#生态联动tier-0-原版兼容--cep-v2-纯选装热插拔)
 
-面向 AstrBot 官方插件市场打造的 **100% 角色中立、跨平台通用空间陪伴插件（`v1.3.0` 正式版）**——内置 **3 档渐进式渲染**（3D 地球与五态天光建筑 / 轻量 2D 平面 / 零负载纯文字陪伴）、**极速冷启动分包（`~58 KB gz`，冷启动仅 6 个请求）**、**Apple 地图风格移动端交互与真实双指捏合缩放**、**绘本建筑风 2D 温馨室内平面图**、**「推窗见TA」轻陪伴闭环与 3–5 天连载微剧情弧**、**有声拍立得明信片墙与 3D 翻面时光明信片**、**多模态视觉审图门控**、**7 套零成本通用世界模板**、**6 套纸感与深色主题**、**3 个高内聚域对话工具（较旧 16 工具直降 ~78% Token）**，以及 **开箱兼容原版陪伴插件的 Tier-0 只读快照桥接 + CEP v2 纯选装零侵入热插拔联动**。
+面向 AstrBot 官方插件市场打造的 **100% 角色中立、跨平台通用空间陪伴插件（`v1.3.1` 正式版）**——内置 **3 档渐进式渲染**（3D 地球与五态天光建筑 / 轻量 2D 平面 / 零负载纯文字陪伴）、**极速冷启动分包（`~58 KB gz`，冷启动仅 6 个请求）**、**Apple 地图风格移动端交互与真实双指捏合缩放**、**绘本建筑风 2D 温馨室内平面图**、**「推窗见TA」轻陪伴闭环与 3–5 天连载微剧情弧**、**有声拍立得明信片墙与 3D 翻面时光明信片**、**多模态视觉审图门控**、**7 套零成本通用世界模板**、**6 套纸感与深色主题**、**3 个高内聚域对话工具（较旧 16 工具直降 ~78% Token）**，以及 **开箱兼容原版陪伴插件的 Tier-0 只读快照桥接 + CEP v2 纯选装零侵入热插拔联动**。
 
 <p align="center">
   <img src="docs/screenshots/hero-desktop-3d-sunlit.webp" alt="陪伴地图桌面端暖阳 3D 城市建筑与双核心暖卡侧栏" width="100%" />

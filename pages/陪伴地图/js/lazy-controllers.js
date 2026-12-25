@@ -2,8 +2,8 @@
 
 import { apiClient } from "./api-client.js";
 import { store } from "./state-store.js";
-const ensureModalDom = (id, app) => import("./lazy-dom-hydrator.js?v=1.3.0").then((m) => m.ensureModalDom(id, app));
-const ensureViewDom = (key, app) => import("./lazy-dom-hydrator.js?v=1.3.0").then((m) => m.ensureViewDom(key, app));
+const ensureModalDom = (id, app) => import("./lazy-dom-hydrator.js?v=1.3.1").then((m) => m.ensureModalDom(id, app));
+const ensureViewDom = (key, app) => import("./lazy-dom-hydrator.js?v=1.3.1").then((m) => m.ensureViewDom(key, app));
 
 export const LAZY_PANEL_MODULES = Object.freeze({
   mapArtStudio: "./map-art-studio.js",
@@ -45,7 +45,7 @@ export function attachLazyControllers(app) {
 
   app.ensureMapEngine = () =>
     loadOnce("mapEngine", async () => {
-      const { MapEngineManager } = await import("./map-engine-manager.js?v=1.3.0");
+      const { MapEngineManager } = await import("./map-engine-manager.js?v=1.3.1");
       const eng = new MapEngineManager(
         {
           slotTier0: document.getElementById("slot-tier0-canvas"),
@@ -87,7 +87,7 @@ export function attachLazyControllers(app) {
 
   app.ensureIndoorRenderer = () =>
     loadOnce("indoorRenderer", async () => {
-      const { createIndoorRenderer } = await import("./lazy-view-factories.js?v=1.3.0");
+      const { createIndoorRenderer } = await import("./lazy-view-factories.js?v=1.3.1");
       const r = await createIndoorRenderer(app);
       app.indoorRenderer = r;
       return r;
@@ -95,7 +95,7 @@ export function attachLazyControllers(app) {
 
   app.ensureCustomCanvas = () =>
     loadOnce("customCanvas", async () => {
-      const { createCustomCanvas } = await import("./lazy-view-factories.js?v=1.3.0");
+      const { createCustomCanvas } = await import("./lazy-view-factories.js?v=1.3.1");
       const c = await createCustomCanvas(app);
       app.customCanvas = c;
       return c;
@@ -103,7 +103,7 @@ export function attachLazyControllers(app) {
 
   app.ensureVnStage = () =>
     loadOnce("vnStage", async () => {
-      const { createVnStage } = await import("./lazy-view-factories.js?v=1.3.0");
+      const { createVnStage } = await import("./lazy-view-factories.js?v=1.3.1");
       const stage = await createVnStage(app);
       app.vnStage = stage;
       return stage;
@@ -114,7 +114,7 @@ export function attachLazyControllers(app) {
   app.ensureArtStudio = () =>
     loadOnce("artStudio", async () => {
       await ensureModalDom("modal-art-studio", app);
-      const { MapArtStudio } = await import("./map-art-studio.js?v=1.3.0");
+      const { MapArtStudio } = await import("./map-art-studio.js?v=1.3.1");
       const inst = new MapArtStudio(app);
       app.artStudio = inst;
       return inst;
@@ -127,7 +127,7 @@ export function attachLazyControllers(app) {
 
   app.ensureIndoorStudio = () =>
     loadOnce("indoorStudio", async () => {
-      const { IndoorStudioController } = await import("./indoor-studio-controller.js?v=1.3.0");
+      const { IndoorStudioController } = await import("./indoor-studio-controller.js?v=1.3.1");
       const inst = new IndoorStudioController(app);
       app.indoorStudio = inst;
       return inst;
@@ -141,7 +141,7 @@ export function attachLazyControllers(app) {
   app.ensureModelSettings = () =>
     loadOnce("modelSettings", async () => {
       await ensureModalDom("modal-settings", app);
-      const { ModelSettingsPanel } = await import("./model-settings-panel.js?v=1.3.0");
+      const { ModelSettingsPanel } = await import("./model-settings-panel.js?v=1.3.1");
       const inst = new ModelSettingsPanel(app);
       inst.bindEvents();
       inst.syncFromState?.(store.state);
@@ -158,7 +158,7 @@ export function attachLazyControllers(app) {
   app.ensureTravelAlbum = () =>
     loadOnce("travelAlbum", async () => {
       await ensureModalDom("modal-travel-album", app);
-      const { TravelAlbumController } = await import("./travel-album.js?v=1.3.0");
+      const { TravelAlbumController } = await import("./travel-album.js?v=1.3.1");
       const inst = new TravelAlbumController(app);
       inst.bindEvents();
       inst.render?.(store.state);
@@ -182,7 +182,7 @@ export function attachLazyControllers(app) {
   app.ensureGlobalSearch = () =>
     loadOnce("globalSearch", async () => {
       await ensureModalDom("modal-global-search", app);
-      const { GlobalSearchPalette } = await import("./global-search.js?v=1.3.0");
+      const { GlobalSearchPalette } = await import("./global-search.js?v=1.3.1");
       const inst = new GlobalSearchPalette(app);
       inst.bindEvents();
       app.globalSearch = inst;
@@ -200,7 +200,7 @@ export function attachLazyControllers(app) {
   app.ensureOfflinePacksUi = () =>
     loadOnce("offlinePacksUi", async () => {
       await ensureModalDom("modal-settings", app);
-      const { OfflinePacksUiController } = await import("../offline-packs-ui.js?v=1.3.0");
+      const { OfflinePacksUiController } = await import("../offline-packs-ui.js?v=1.3.1");
       const inst = new OfflinePacksUiController(app);
       inst.mount?.();
       app.offlinePacksUi = inst;
@@ -216,7 +216,7 @@ export function attachLazyControllers(app) {
   app.ensureSceneGallery = () =>
     loadOnce("sceneGallery", async () => {
       await Promise.all([ensureViewDom("scene", app), ensureModalDom("modal-art-studio", app)]);
-      const { SceneArtGallery } = await import("./scene-art-gallery.js?v=1.3.0");
+      const { SceneArtGallery } = await import("./scene-art-gallery.js?v=1.3.1");
       const inst = new SceneArtGallery(app);
       inst.syncFromState?.(store.state);
       app.sceneGallery = inst;
@@ -232,7 +232,7 @@ export function attachLazyControllers(app) {
   app.ensureMemoryModal = () =>
     loadOnce("memoryModal", async () => {
       await ensureModalDom("modal-memory-detail", app);
-      const { MemoryCapsuleModal } = await import("./memory-capsule-modal.js?v=1.3.0");
+      const { MemoryCapsuleModal } = await import("./memory-capsule-modal.js?v=1.3.1");
       const inst = new MemoryCapsuleModal(app);
       app.memoryModal = inst;
       return inst;
@@ -249,7 +249,7 @@ export function attachLazyControllers(app) {
 
   app.ensureMoodPopover = () =>
     loadOnce("moodPopover", async () => {
-      const { MoodPopoverController } = await import("./mood-popover.js?v=1.3.0");
+      const { MoodPopoverController } = await import("./mood-popover.js?v=1.3.1");
       const inst = new MoodPopoverController(app);
       app.moodPopover = inst;
       return inst;
@@ -264,7 +264,7 @@ export function attachLazyControllers(app) {
   app.ensureCustomSceneArt = () =>
     loadOnce("customSceneArt", async () => {
       await ensureViewDom("scene", app);
-      const mod = await import("./scene-custom-art-popover.js?v=1.3.0");
+      const mod = await import("./scene-custom-art-popover.js?v=1.3.1");
       const inst = new mod.SceneCustomArtPopover(app);
       inst.syncFromState?.(store.state);
       app.customSceneArt = inst;
@@ -309,7 +309,7 @@ export function attachLazyControllers(app) {
 
   app.ensureArtJobTracker = () =>
     loadOnce("artJobTracker", async () => {
-      const { ArtJobTracker } = await import("./art-job-tracker.js?v=1.3.0");
+      const { ArtJobTracker } = await import("./art-job-tracker.js?v=1.3.1");
       const inst = new ArtJobTracker(app, {
         onBackdropReady: async (a, job, res) => { await a.hydrateWorldBackdrops?.(); await a.artStudio?.onBackdropJobReady?.(job, res); },
       });
@@ -380,7 +380,7 @@ export function attachLazyControllers(app) {
   app.ensureWorldStudio = () =>
     loadOnce("worldStudio", async () => {
       await Promise.all([ensureViewDom("workshop", app), ensureModalDom("modal-world-apply-confirm", app)]);
-      const mod = await import("./world-studio-controller.js?v=1.3.0");
+      const mod = await import("./world-studio-controller.js?v=1.3.1");
       mod.bindWorldStudioEvents(app);
       return mod;
     });
@@ -416,7 +416,7 @@ export function attachLazyControllers(app) {
 
   app.ensureCinemaControllers = () =>
     loadOnce("cinema", async () => {
-      const mod = await import("./v241-cinema-bridge.js?v=1.3.0");
+      const mod = await import("./v241-cinema-bridge.js?v=1.3.1");
       mod.attachV241CinemaControllers(app);
       return mod;
     });
@@ -441,14 +441,14 @@ export function attachLazyControllers(app) {
   app.ensureSettingsMedia = () =>
     loadOnce("settingsMedia", async () => {
       await ensureModalDom("modal-settings", app);
-      const mod = await import("./settings-media-controller.js?v=1.3.0");
+      const mod = await import("./settings-media-controller.js?v=1.3.1");
       mod.bindSettingsAndMediaEvents(app);
       return mod;
     });
 
   app.ensureUserAvatar = () =>
     loadOnce("userAvatar", async () => {
-      const { UserAvatarController } = await import("./user-avatar-controller.js?v=1.3.0");
+      const { UserAvatarController } = await import("./user-avatar-controller.js?v=1.3.1");
       const inst = new UserAvatarController(app);
       inst.bindEvents();
       inst.renderSettings?.(store.state);
@@ -465,7 +465,7 @@ export function attachLazyControllers(app) {
 
   app.ensureWorldWelcome = () =>
     loadOnce("worldWelcome", async () => {
-      const { WorldWelcomeCardController } = await import("./world-welcome-card.js?v=1.3.0");
+      const { WorldWelcomeCardController } = await import("./world-welcome-card.js?v=1.3.1");
       const inst = new WorldWelcomeCardController(app);
       inst.bindEvents();
       inst.render?.(store.state);
@@ -475,7 +475,7 @@ export function attachLazyControllers(app) {
 
   app.ensureCoCreateStudio = () =>
     loadOnce("cocreateStudio", async () => {
-      const { CoCreateStudioController } = await import("./cocreate-studio.js?v=1.3.0");
+      const { CoCreateStudioController } = await import("./cocreate-studio.js?v=1.3.1");
       const inst = new CoCreateStudioController(app, store, apiClient);
       inst.mount();
       app.cocreateStudio = inst;

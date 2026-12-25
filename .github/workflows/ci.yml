@@ -86,15 +86,29 @@ jobs:
           assert m_fe_meta and m_fe_meta.group(1) == v_meta, (
               f"Frontend mc-asset-version mismatch: {m_fe_meta.group(1) if m_fe_meta else None!r} vs {v_meta!r}"
           )
+          bm_path = fe_root / "dist" / "bundle-manifest.json"
+          entry_ver = None
+          if bm_path.is_file():
+              bm = json.loads(bm_path.read_text(encoding="utf-8"))
+              assert bm.get("asset_version") == v_meta, (
+                  f"bundle-manifest asset_version mismatch: {bm.get('asset_version')!r} vs {v_meta!r}"
+              )
+              bhash = str(bm.get("build_hash") or "")
+              assert re.fullmatch(r"[0-9a-f]{8}", bhash), f"Invalid bundle-manifest build_hash: {bhash!r}"
+              entry_ver = bm.get("entry_version_tag")
+              assert entry_ver == f"{v_meta}-{bhash}", (
+                  f"bundle-manifest entry_version_tag mismatch: {entry_ver!r} vs {v_meta}-{bhash!r}"
+              )
           fe_hits = 0
           fe_mismatches = []
           for p in sorted(fe_root.rglob("*")):
               if not p.is_file() or p.suffix not in {".html", ".js", ".mjs", ".css"} or "vendor" in p.parts:
                   continue
               text = p.read_text(encoding="utf-8", errors="ignore")
+              allowed = {v_meta, entry_ver} if (p == fe_root / "index.html" and entry_ver) else {v_meta}
               for m in re.finditer(r"\?v=([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?)", text):
                   fe_hits += 1
-                  if m.group(1) != v_meta:
+                  if m.group(1) not in allowed:
                       fe_mismatches.append(f"{p.relative_to(root).as_posix()}:?v={m.group(1)}")
           assert fe_hits > 0, "Expected at least one ?v= asset reference under pages/陪伴地图/"
           assert not fe_mismatches, f"Frontend ?v= version mismatch (expected {v_meta}): {fe_mismatches[:10]}"

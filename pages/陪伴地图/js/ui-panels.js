@@ -74,7 +74,7 @@ export class UiPanels {
       if (mobEl) { mobEl.hidden = true; mobEl.innerHTML = ""; }
       return;
     }
-    void import("./linkage-diagnostics.js?v=1.3.0").then((m) => {
+    void import("./linkage-diagnostics.js?v=1.3.1").then((m) => {
       const latest = this.state || state;
       if (el) {
         m.renderActiveScheduleBanner(el, latest, this._itineraryLegs, {
@@ -622,7 +622,7 @@ export class UiPanels {
       window.innerWidth < 768 ||
       (window.innerHeight <= 500 && window.innerWidth <= 960);
     if (!isMobile) return;
-    void import("./ui-mobile-sheet.js?v=1.3.0").then((m) => m.renderMobileSheetDom(this, this.state || state));
+    void import("./ui-mobile-sheet.js?v=1.3.1").then((m) => m.renderMobileSheetDom(this, this.state || state));
   }
 
   closePlaceChat() {
@@ -700,7 +700,7 @@ export class UiPanels {
       if (chatTarget !== store.target || !event.currentTarget.isConnected || store.state.selectedPlaceId !== place.place_id) return;
       const ctx = { surface: "landmark", landmark_id: place.place_id, landmark_name: place.name, place_name: place.name, city: place.city || "", lat: place.lat, lng: place.lng, summary: place.summary || "" };
       if (this.callbacks.onOpenQuickChat?.(ctx) || !qcSlot) return;
-      void toggleQuickChat(qcSlot, event.currentTarget, () => import("./quick-chat-composer.js?v=1.3.0"), {
+      void toggleQuickChat(qcSlot, event.currentTarget, () => import("./quick-chat-composer.js?v=1.3.1"), {
         context: ctx, apiClient, store, placeholder: `就「${place.name}」聊两句…`, onToast: (m, t) => this.toast(m, t),
       });
     });
@@ -765,7 +765,7 @@ export class UiPanels {
     if (drawer) drawer.inert = !open;
     backdrop?.classList.toggle("is-open", open);
     if (!open) return;
-    void import("./settings-form-renderer.js?v=1.3.0").then((m) => m.renderWorkshopDrawer(this, this.state || state));
+    void import("./settings-form-renderer.js?v=1.3.1").then((m) => m.renderWorkshopDrawer(this, this.state || state));
   }
 
   _renderAvatarNode(el, src, roleName) {
@@ -842,7 +842,7 @@ export class UiPanels {
 
   _renderSettingsValues(state, { forceForm = false } = {}) {
     if (typeof document === "undefined" || !document.getElementById("modal-settings")) return;
-    void import("./settings-form-renderer.js?v=1.3.0")
+    void import("./settings-form-renderer.js?v=1.3.1")
       .then((m) => m.renderSettingsFormValues(this, this.state || state, { forceForm }))
       .catch((err) => handleLazyChunkError(err, "modal-settings", { app: this._photoPinAppRef, store }));
   }
@@ -853,7 +853,7 @@ export class UiPanels {
     if (!pin) return;
     void Promise.all([
       this._photoPinAppRef?.ensureModalDom?.("modal-photo-lightbox"),
-      import("./photo-lightbox-actions.js?v=1.3.0"),
+      import("./photo-lightbox-actions.js?v=1.3.1"),
     ])
       .then(([, m]) => m.renderPhotoLightboxModal(this, pin, { apiClient, store, quickPhotoSrc }))
       .catch((err) => handleLazyChunkError(err, "modal-photo-lightbox", { app: this._photoPinAppRef, store }));
@@ -868,7 +868,7 @@ export class UiPanels {
       const modalId = kind === "memory" ? "modal-add-memory" : "modal-add-photo";
       const [, mod] = await Promise.all([
         this._photoPinAppRef?.ensureModalDom?.(modalId),
-        import("./place-records.js?v=1.3.0"),
+        import("./place-records.js?v=1.3.1"),
       ]);
       if (target === store.target) mod.openPlaceForm(this._photoPinAppRef, kind, placeId, target);
     } catch (error) {
@@ -882,7 +882,7 @@ export class UiPanels {
   openPreviewGateModal() {
     void Promise.all([
       this._photoPinAppRef?.ensureModalDom?.("modal-preview-gate"),
-      import("./photo-lightbox-actions.js?v=1.3.0"),
+      import("./photo-lightbox-actions.js?v=1.3.1"),
     ])
       .then(([, m]) => m.renderPreviewGateModal(this, { apiClient, store }))
       .catch((err) => handleLazyChunkError(err, "modal-preview-gate", { app: this._photoPinAppRef, store }));

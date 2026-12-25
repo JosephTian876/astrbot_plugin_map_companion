@@ -225,8 +225,8 @@ test("W10 [6]: ArtJobTracker NEVER emits fake success toast on stripped art_job_
 
   store.applyBootstrap({
     world: { world_id: "w_sse", role_id: "r_sse", mode: "real" },
-    places: [{ place_id: "p_sse", name: "维也纳客厅" }],
-    scene_snapshot: { place_id: "p_sse", place_name: "维也纳客厅" },
+    places: [{ place_id: "p_sse", name: "晨光客厅" }],
+    scene_snapshot: { place_id: "p_sse", place_name: "晨光客厅" },
     scene_art: { has_art: false },
   });
 
@@ -441,8 +441,8 @@ test("W10 [8]: Queued art-job toast is dismissed immediately inside _finalizeJob
 
   store.applyBootstrap({
     world: { world_id: "w_toast", role_id: "r_toast", mode: "real" },
-    places: [{ place_id: "p_toast", name: "维也纳公寓" }],
-    scene_snapshot: { place_id: "p_toast", place_name: "维也纳公寓" },
+    places: [{ place_id: "p_toast", name: "晨光公寓" }],
+    scene_snapshot: { place_id: "p_toast", place_name: "晨光公寓" },
     scene_art: { has_art: false },
   });
 
@@ -554,7 +554,7 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
   const { apiClient } = await importJs("api-client.js");
 
   const FAKE_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
-  const REAL_CACHE_KEY = "sc_kazusa_3e574f1055e3b3bd569f_e8cb9dc1201a1827";
+  const REAL_CACHE_KEY = "sc_companion_a_3e574f1055e3b3bd569f_e8cb9dc1201a1827";
   const REAL_ART_KEY = "art_e1bb26e01ac3";
   const REAL_ETAG = "3b2d8108881e5c35";
 
@@ -574,8 +574,8 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
     // 0) sameSceneArt accepts key alias / cache_key drift for same art_key, while still rejecting distinct art_keys on shared cache_key
     assert.equal(
       sameSceneArt(
-        { has_art: true, art_key: REAL_ART_KEY, cache_key: REAL_ART_KEY, etag: REAL_ETAG, place_id: "vienna:apartment" },
-        { has_art: true, art_key: REAL_ART_KEY, cache_key: REAL_CACHE_KEY, etag: REAL_ETAG, place_id: "vienna:apartment" }
+        { has_art: true, art_key: REAL_ART_KEY, cache_key: REAL_ART_KEY, etag: REAL_ETAG, place_id: "harbor:apartment" },
+        { has_art: true, art_key: REAL_ART_KEY, cache_key: REAL_CACHE_KEY, etag: REAL_ETAG, place_id: "harbor:apartment" }
       ),
       true
     );
@@ -590,13 +590,13 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
 
     // 1) Initial boot on :6185 in scene view with no art yet
     store.applyBootstrap({
-      world: { world_id: "w_vienna", role_id: "kazusa", mode: "real" },
-      places: [{ place_id: "vienna:apartment", name: "维也纳公寓" }],
+      world: { world_id: "w_harbor", role_id: "companion_a", mode: "real" },
+      places: [{ place_id: "harbor:apartment", name: "晨光公寓" }],
       scene_snapshot: {
         snapshot_id: "snap_1",
-        place_id: "vienna:apartment",
+        place_id: "harbor:apartment",
         room_id: "bedroom",
-        place_name: "维也纳公寓",
+        place_name: "晨光公寓",
         backdrop_url: "./api/scene/art/should_be_gated_on_6185",
       },
       scene_art: { has_art: false },
@@ -615,8 +615,8 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
     let getSceneArtDataCalls = 0;
     t.mock.method(apiClient, "getSceneArtData", async (key, params) => {
       getSceneArtDataCalls += 1;
-      assert.equal(params.role_id, "kazusa");
-      assert.equal(params.world_id, "w_vienna");
+      assert.equal(params.role_id, "companion_a");
+      assert.equal(params.world_id, "w_harbor");
       return {
         cache_key: key, // deliberately hostile legacy echo of art_key!
         art_key: REAL_ART_KEY,
@@ -634,7 +634,7 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
       return new Promise((resolve) => {
         releaseSceneGet = () =>
           resolve({
-            scene_snapshot: { snapshot_id: "snap_1", place_id: "vienna:apartment", room_id: "bedroom", place_name: "维也纳公寓" },
+            scene_snapshot: { snapshot_id: "snap_1", place_id: "harbor:apartment", room_id: "bedroom", place_name: "晨光公寓" },
             scene_art: {
               has_art: true,
               art_key: REAL_ART_KEY,
@@ -703,9 +703,9 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
         this.refreshStateCount += 1;
         // Apply realistic :6185 /api/bootstrap with real cache_key and NO data_url!
         store.applyBootstrap({
-          world: { world_id: "w_vienna", role_id: "kazusa", mode: "real" },
-          places: [{ place_id: "vienna:apartment", name: "维也纳公寓" }],
-          scene_snapshot: { snapshot_id: "snap_1", place_id: "vienna:apartment", room_id: "bedroom", place_name: "维也纳公寓" },
+          world: { world_id: "w_harbor", role_id: "companion_a", mode: "real" },
+          places: [{ place_id: "harbor:apartment", name: "晨光公寓" }],
+          scene_snapshot: { snapshot_id: "snap_1", place_id: "harbor:apartment", room_id: "bedroom", place_name: "晨光公寓" },
           scene_art: {
             has_art: true,
             art_key: REAL_ART_KEY,
@@ -722,7 +722,7 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
     app.artJobTracker = tracker;
 
     // 2) Job is running -> sceneArtGenerating === true
-    tracker.trackJob({ job_id: "job_live_1", kind: "scene_art", status: "running", role_id: "kazusa", world_id: "w_vienna", place_id: "vienna:apartment" });
+    tracker.trackJob({ job_id: "job_live_1", kind: "scene_art", status: "running", role_id: "companion_a", world_id: "w_harbor", place_id: "harbor:apartment" });
     assert.equal(store.state.sceneArtGenerating, true);
 
     // Mock queryJob returning completed WITHOUT inline data_url (forces _finalizeJob -> getSceneArtData path!)
@@ -731,9 +731,9 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
         job_id: "job_live_1",
         kind: "scene_art",
         status: "completed",
-        role_id: "kazusa",
-        world_id: "w_vienna",
-        place_id: "vienna:apartment",
+        role_id: "companion_a",
+        world_id: "w_harbor",
+        place_id: "harbor:apartment",
         result: {
           scene_art: {
             has_art: true,
@@ -767,7 +767,7 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
 
     // 4) RC2: Stale /api/scene returning has_art=false right after finalize MUST preserve fresh scene_art!
     t.mock.method(apiClient, "getScene", async () => ({
-      scene_snapshot: { snapshot_id: "snap_1", place_id: "vienna:apartment", room_id: "bedroom", place_name: "维也纳公寓" },
+      scene_snapshot: { snapshot_id: "snap_1", place_id: "harbor:apartment", room_id: "bedroom", place_name: "晨光公寓" },
       scene_art: { has_art: false },
     }));
     await app._refreshSceneSnapshot();
@@ -777,7 +777,7 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
     // 5) SSE photo_pinned (stripped -> triggers refreshState -> applyBootstrap without data_url) + user_device_update + scene_update!
     routeSseEventToApp(app, store, {
       type: "photo_pinned",
-      data: { pin_id: "pin_44", role_id: "kazusa", world_id: "w_vienna", action: "photo_pinned" },
+      data: { pin_id: "pin_44", role_id: "companion_a", world_id: "w_harbor", action: "photo_pinned" },
     });
     await new Promise((r) => setTimeout(r, 15));
     assert.ok(app.refreshStateCount >= 1);
@@ -785,7 +785,7 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
 
     routeSseEventToApp(app, store, {
       type: "user_device_update",
-      data: { role_id: "kazusa", world_id: "w_vienna", sync_required: true },
+      data: { role_id: "companion_a", world_id: "w_harbor", sync_required: true },
     });
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(store.state.resolvedSceneArtSrc, FAKE_DATA_URL, "RC1: user_device_update bootstrap MUST preserve resolvedSceneArtSrc");
@@ -793,9 +793,9 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
     routeSseEventToApp(app, store, {
       type: "scene_update",
       data: {
-        role_id: "kazusa",
-        world_id: "w_vienna",
-        scene_snapshot: { snapshot_id: "snap_2", place_id: "vienna:apartment", room_id: "bedroom", place_name: "维也纳公寓" },
+        role_id: "companion_a",
+        world_id: "w_harbor",
+        scene_snapshot: { snapshot_id: "snap_2", place_id: "harbor:apartment", room_id: "bedroom", place_name: "晨光公寓" },
         scene_art: {
           has_art: true,
           art_key: REAL_ART_KEY,
@@ -812,9 +812,9 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
     routeSseEventToApp(app, store, {
       type: "scene_update",
       data: {
-        role_id: "kazusa",
-        world_id: "w_vienna",
-        scene_snapshot: { snapshot_id: "snap_3", place_id: "vienna:apartment", room_id: "bedroom", place_name: "维也纳公寓" },
+        role_id: "companion_a",
+        world_id: "w_harbor",
+        scene_snapshot: { snapshot_id: "snap_3", place_id: "harbor:apartment", room_id: "bedroom", place_name: "晨光公寓" },
         scene_art: {
           has_art: true,
           art_key: "art_brand_new_2",
@@ -830,9 +830,9 @@ test("W10 [9] RC1+RC2+RC4: :6185 PluginViewFrame (isDashboardHost=true) keeps sc
     assert.equal(store.state.scene_art?.cache_key, "sc_brand_new_2", "RC1: new art canonical cache_key preserved");
 
     // 7) RC4: hydrateFromBootstrap deletes settled/failed jobs from _activeJobs & flips sceneArtGenerating -> false!
-    tracker.trackJob({ job_id: "job_stale_fail", kind: "scene_art", status: "running", role_id: "kazusa", world_id: "w_vienna" });
+    tracker.trackJob({ job_id: "job_stale_fail", kind: "scene_art", status: "running", role_id: "companion_a", world_id: "w_harbor" });
     assert.equal(store.state.sceneArtGenerating, true);
-    tracker.hydrateFromBootstrap([{ job_id: "job_stale_fail", kind: "scene_art", status: "failed", role_id: "kazusa", world_id: "w_vienna" }]);
+    tracker.hydrateFromBootstrap([{ job_id: "job_stale_fail", kind: "scene_art", status: "failed", role_id: "companion_a", world_id: "w_harbor" }]);
     assert.equal(tracker._activeJobs.has("job_stale_fail"), false);
     assert.equal(store.state.sceneArtGenerating, false);
 

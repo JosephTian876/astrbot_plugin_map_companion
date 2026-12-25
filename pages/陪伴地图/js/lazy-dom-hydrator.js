@@ -31,7 +31,7 @@ function _bindModalDomOnce(modalId, app) {
     document.getElementById("ai-builder-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        const { submitAiWorldBuilder } = await import("./world-transfer.js?v=1.3.0");
+        const { submitAiWorldBuilder } = await import("./world-transfer.js?v=1.3.1");
         await submitAiWorldBuilder(app);
       } catch (err) {
         app?.ui?.toast?.(err?.message || "创建世界失败", "risk");
@@ -161,7 +161,7 @@ function _bindViewDomOnce(viewKey, app) {
       let recipient;
       const open = async (target, file) => {
         try {
-          const { openWorldTransfer } = await import("./world-transfer.js?v=1.3.0");
+          const { openWorldTransfer } = await import("./world-transfer.js?v=1.3.1");
           if (target === store.target) openWorldTransfer(app, { target, zipped, file });
         } catch (error) {
           app?.ui?.toast?.(error.message || "请重新打开分享窗口", "risk");
@@ -194,10 +194,10 @@ export async function ensureModalDom(modalId, app = null) {
   const task = (async () => {
     let html = "";
     if (modalId === "modal-settings") {
-      const mod = await import("./lazy-settings-markup.js?v=1.3.0");
+      const mod = await import("./lazy-settings-markup.js?v=1.3.1");
       html = mod.SETTINGS_MODAL_MARKUP || "";
     } else {
-      const mod = await import("./lazy-modals-markup.js?v=1.3.0");
+      const mod = await import("./lazy-modals-markup.js?v=1.3.1");
       html = mod.LAZY_MODAL_MARKUP?.[modalId] || "";
     }
     if (!html) return document.getElementById(modalId);
@@ -237,7 +237,7 @@ export async function ensureViewDom(viewKey, app = null) {
   }
   if (_inflightViews.has(viewKey)) return _inflightViews.get(viewKey);
   const task = (async () => {
-    const mod = await import("./lazy-views-markup.js?v=1.3.0");
+    const mod = await import("./lazy-views-markup.js?v=1.3.1");
     const html = mod.LAZY_VIEW_MARKUP?.[viewKey] || "";
     if (html && (el.hasAttribute?.("data-lazy-view") || !el.children?.length)) {
       el.innerHTML = html;

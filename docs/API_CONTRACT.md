@@ -223,3 +223,10 @@ All 14 routes below are mounted identically under `/api/<path>` (standalone) and
 
 ### 5. Smart Neighborhood Tile Prefetch (`POST /api/tiles/prefetch`)
 - Body: `{provider, z, x, y}` (`source` alias accepted). Rate-limited, capped at `<= 8` adjacent neighbors, strictly preserves `persist_disk=False` memory-only compliance for Esri/AMap and blocks forbidden commercial sources (`403`).
+
+---
+
+## v1.3.1 Contract Clarifications & Hardening
+- **Mobile Bundle `story_arc`**: `GET /api/mobile-bundle` exposes top-level `story_arc` in both full (`lite=0`) and glance (`lite=1`, `< 2048 B`) modes for `scope=private` (always `null` under `scope=group`).
+- **Static Asset Immutable Caching**: `static_file` emits `Cache-Control: public, max-age=31536000, immutable` only for content-hashed chunks (`dist/chunks/*-<hash>.js`) or build-hashed entrypoint queries (`?v=<ver>-<8hex>`); plain / bare-semver entrypoints use `Cache-Control: no-cache` + `ETag` (`304 Not Modified`).
+- **CEP v2 Scene Art Bridge & Media Persistence**: `POST /api/scene/generate-art` supports CEP v2 `ExtensionWindow` native image generation & artifact reads up to `300s` timeout and `32 MiB`, maps 9 structured Chinese failure messages, preserves `cache_key` across Dashboard `:6185` iframe refreshes, and enforces indoor cache/room fallback without clobbering freshly completed art.
