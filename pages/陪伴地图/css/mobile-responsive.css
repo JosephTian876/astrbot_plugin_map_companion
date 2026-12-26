@@ -320,6 +320,46 @@
   text-overflow: ellipsis;
 }
 
+/* <=430px 竖屏手机顶栏精排：隐去三段切换小图标并收紧间距，确保「地图 / 场景 / 室内」在全部视图与联动返回键并存时 100% 完整无截断且保持 >=44px 触控热区 */
+@media (max-width: 430px) {
+  :root.mc-mobile-ui:not([data-embed="android"]) .mc-topbar {
+    padding-left: calc(6px + env(safe-area-inset-left, 0px));
+    padding-right: calc(6px + env(safe-area-inset-right, 0px));
+    gap: 4px;
+  }
+
+  :root.mc-mobile-ui .mc-topbar-left,
+  :root[data-embed="android"] .mc-topbar-left {
+    gap: 4px;
+  }
+
+  :root.mc-mobile-ui .mc-triad,
+  :root[data-embed="android"] .mc-triad {
+    max-width: none;
+    gap: 2px;
+  }
+
+  :root.mc-mobile-ui .mc-triad-btn,
+  :root[data-embed="android"] .mc-triad-btn {
+    padding: 0 4px;
+    gap: 0;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+
+  :root.mc-mobile-ui .mc-triad-btn .mc-ico,
+  :root[data-embed="android"] .mc-triad-btn .mc-ico {
+    display: none;
+  }
+
+  :root.mc-mobile-ui .mc-triad-btn.has-mobile-short > .mc-triad-short,
+  :root[data-embed="android"] .mc-triad-btn.has-mobile-short > .mc-triad-short {
+    overflow: visible;
+    text-overflow: clip;
+  }
+}
+
 :root.mc-mobile-ui .mc-topbar-right,
 :root[data-embed="android"] .mc-topbar-right {
   flex: 0 0 auto;

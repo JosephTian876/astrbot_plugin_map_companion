@@ -207,3 +207,13 @@ test("v1.3.2 mobile-responsive.css: all 8 audited interactive controls enforce >
     assert.match(mobCss, re, `Mobile touch target < 44px for ${label}`);
   }
 });
+
+test("v1.3.2 mobile-responsive.css <=430px: triad hides icons and prevents truncation of 地图/场景/室内", () => {
+  const mobCss = fs.readFileSync(path.join(PAGE_DIR, "css", "mobile-responsive.css"), "utf8");
+  const idx = mobCss.indexOf("@media (max-width: 430px)");
+  assert.ok(idx >= 0, "Missing @media (max-width: 430px) compact mobile topbar rule");
+  const slice = mobCss.slice(idx, idx + 1200);
+  assert.match(slice, /\.mc-triad-btn\s+\.mc-ico[\s\S]*?display:\s*none;/, "Must hide triad icons <=430px");
+  assert.match(slice, /\.mc-triad-short[\s\S]*?text-overflow:\s*clip;/, "Must prevent ellipsis truncation on 2-char triad labels <=430px");
+  assert.match(slice, /\.mc-triad\s*\{[^}]*max-width:\s*none;/, "Must let triad use full available topbar width <=430px");
+});

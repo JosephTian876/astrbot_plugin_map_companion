@@ -4,8 +4,8 @@
   "format": "esm",
   "splitting": true,
   "asset_version": "1.3.2",
-  "build_hash": "8441117e",
-  "entry_version_tag": "1.3.2-8441117e",
+  "build_hash": "3a908b09",
+  "entry_version_tag": "1.3.2-3a908b09",
   "boot_entry": "dist/boot.js",
   "css_bundle": "dist/app.css",
   "static_boot_js": [
@@ -294,8 +294,8 @@
   "css_outputs": [
     {
       "file": "dist/app.css",
-      "bytes": 427025,
-      "gzip_bytes": 66027
+      "bytes": 427823,
+      "gzip_bytes": 66115
     }
   ],
   "cold_start_assets": [
@@ -307,5 +307,5 @@
     "dist/chunks/chunk-4ZEJ3WGZ.js"
   ],
   "cold_start_request_count": 6,
-  "total_dist_bytes": 2579578
+  "total_dist_bytes": 2580376
 }
