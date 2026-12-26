@@ -279,8 +279,8 @@
   flex: 1 1 auto;
   min-width: 0;
   max-width: 248px;
-  height: 44px;
-  padding: 2px;
+  min-height: 44px;
+  padding: 3px;
   gap: 2px;
   border-radius: var(--mc-r-track);
 }
