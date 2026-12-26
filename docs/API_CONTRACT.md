@@ -230,3 +230,10 @@ All 14 routes below are mounted identically under `/api/<path>` (standalone) and
 - **Mobile Bundle `story_arc`**: `GET /api/mobile-bundle` exposes top-level `story_arc` in both full (`lite=0`) and glance (`lite=1`, `< 2048 B`) modes for `scope=private` (always `null` under `scope=group`).
 - **Static Asset Immutable Caching**: `static_file` emits `Cache-Control: public, max-age=31536000, immutable` only for content-hashed chunks (`dist/chunks/*-<hash>.js`) or build-hashed entrypoint queries (`?v=<ver>-<8hex>`); plain / bare-semver entrypoints use `Cache-Control: no-cache` + `ETag` (`304 Not Modified`).
 - **CEP v2 Scene Art Bridge & Media Persistence**: `POST /api/scene/generate-art` supports CEP v2 `ExtensionWindow` native image generation & artifact reads up to `300s` timeout and `32 MiB`, maps 9 structured Chinese failure messages, preserves `cache_key` across Dashboard `:6185` iframe refreshes, and enforces indoor cache/room fallback without clobbering freshly completed art.
+
+---
+
+## v1.3.2 Contract Clarifications & Hardening
+- **Companion Image Route Preference (`companion_image_route`)**: `GET /api/providers` surfaces `companion_image_routes_supported`, `companion_image_routes`, `companion_image_default_route`, `companion_image_route`, and `effective_companion_image_route`; `POST /api/scene/generate-art` accepts optional `companion_image_route` / `preferred_route` and forwards `preferred_route` to CEP v2 `submit_extension_image` when non-empty (with transparent 1x legacy fallback if an older host rejects `unsupported_image_parameter`).
+- **SSE Events**: `step_fog_unlocked` and `legacy_claimed` are emitted on private-scope step milestone unlocks / cross-world legacy claims and subscribed by `sse-sync-client.js`.
+- **Chinese-Capable Online Image Polish Fallback**: On Chinese-capable online multimodal backends (`online:*`, `prompt_mode="natural"`, `openai_compatible`), polisher refusal/timeout gracefully falls back to direct prompt submission (`direct_cjk_fallback=True`) instead of aborting generation, while English-tag backends (NAI / SD WebUI / ComfyUI) preserve strict refusal diagnostics.

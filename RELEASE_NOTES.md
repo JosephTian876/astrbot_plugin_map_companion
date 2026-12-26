@@ -1,5 +1,33 @@
 # 陪伴地图 (`astrbot_plugin_map_companion`) 发布说明
 
+## v1.3.2 — 陪伴生图路线独立偏好 × 深度联动情绪/外貌映射 × 移除过度防御 × 全主题 WCAG AA 零竖线与 44px 触控精修 × 商店全仓 0 违规合规
+
+本维护版本基于 `v1.3.1`（AGPL-3.0）发布，聚焦 **陪伴主插件深度生态联动**、**移除私聊改房与中文在线绘景过度防御**、**全主题像素级 WCAG AA 对比度与 44px 移动端触控精修**，以及 **`cloud.astrbot.app` 官方插件市场全仓（含 `tests/`）零违规异步合规**，老用户无痛无缝升级。
+
+---
+
+### 1. 陪伴生图路线偏好（`companion_image_route`）× 深度生态联动补齐
+- **独立生图路线选择器（`ai_art_models.companion_image_route`）**：默认 `""` 跟随陪伴主插件全局生图队列，同时支持在「设置 → 模型与绘景」及「此刻场景 → 自定义画面浮层」按需指定路线（如在线多模态或 NAI 标签模型）并实时展示生效路线状态胶囊；独立运行或对接旧版陪伴主插件时自动优雅隐藏/回退（若旧宿主拒绝 `preferred_route`，自动单次剥离字段重试），升级 100% 无痛；
+- **情绪轴与外貌提示深度同步（`snapshot_mapper.py`）**：`_extract_mood()` 同步读取顶层 `mood`/`mood_axes` 并无缝回落 `role_state.mood_summary`，并稳定透出 `appearance_hint` 供绘景提示词复用；
+- **CEP v2 异步外部状态租约与 SSE 实时事件补全**：修复 `cep_v2_adapter.py` 异步 `put_external_state` 完成后回写租约缓存与状态令牌；`sse-sync-client.js` 补齐 `step_fog_unlocked` 与 `legacy_claimed` 实时订阅并触发私密态面板增量刷新。
+
+### 2. 移除过度防御：私聊显式授权改房与中文在线生图润色容错
+- **私聊主人显式授权房间布置不再被硬拦截**：`main.py`（`map_room_studio` / `map_cobuild_room`）与 `indoor_cobuild.py` 仅在私聊窗口且严格传入布尔 `user_approved=True` 时放行直接落地并自动留存可一键回滚的 `layout_rev` 历史快照；群聊只读铁壁、破坏性整屋重构及自主无人指令提案确认机制保持 100% 完好；
+- **中文原生在线生图润色容错**：`generation.py` / `providers.py` 精准区分原生支持中文的在线多模态生图路线与纯英文标签模型（NAI / SD WebUI / ComfyUI）——当润色辅助模型临时误拒、超时或不可用时，中文原生在线生图自动携带参考图直出中文画面需求（`direct_cjk_fallback`），不再卡死正常绘景。
+
+### 3. 全主题 WCAG AA 对比度、零竖线纸感、44px 触控热区与 Android 植物主题同步
+- **全主题零竖线（`courtyard` & `walnut`）**：彻底清除 `walnut` 胡桃木主题残余 `90deg` 竖线纹理（`--mc-paper-pattern: none`），实现全套主题温润纯粹的纸面层次；
+- **8 套主题 144 组色彩组合 WCAG AA `>= 4.5:1` 数学实测全达标**：精修 `dawn` / `courtyard` / `dusk` / `night` / `walnut` / `contrast` / `botanical` / `botanical_dark` 全部正文与交互按钮对比度令牌（实测 `0` 项 `< 4.5:1`）；
+- **移动端 8 处 `< 44px` 交互按钮全量升级至 `>= 44px` 触控热区**（`mobile-responsive.css`）；
+- **无缝收纳 `botanical` / `botanical_dark` 嵌入式主题**：`theme-core.js` 与 `android-bridge-helpers.js` 完整注册植物系双主题（保留 6 套核心官方主题不变），彻底消除 Android WebView 同步主题时的回退闪烁。
+
+### 4. `cloud.astrbot.app` 官方插件市场全仓 100% 合规与异步卫生加固
+- **全仓 239 个 Python 文件（含 `tests/`）达成 `0` `logging` / `0` `print()` / `0` `__del__`**：清零 `tests/test_routine_semantics.py` 与 `tests/test_tile_cache_integrity.py` 中的 4 处调试 `print()`；
+- **全面下放非测试 `async def` 内的同步文件/SQLite/大图读写辅助调用至 `asyncio.to_thread`**：覆盖场景与底图读写（`generation.py` / `backends.py` / `media_jobs.py`）、室内共创上下文解析（`indoor_cobuild.py`）、静态文件元信息探测（`handlers_core.py`）、代理上游解析（`gateway_mount.py`）与相册/收据写入，并在 `terminate()` 中纳入 `_hd_geo_prewarm_task` 取消收尾；
+- **永久 AST 卫兵升级（`tests/test_async_event_loop_hygiene.py`）**：全仓扫描扩展至 `tests/` 并新增动态传递调用图守卫，自动拦截未来任意新增的未下放同步文件/SQLite 辅助调用。
+
+---
+
 ## v1.3.1 — AstrBot Cloud 异步规范全量合规 × CEP v2 场景绘景与 `:6185` 外框画作持久自愈 × 局部设备同步防误吊销 × 防强缓存脑裂与全端 HUD 精修
 
 本维护版本基于 `v1.3.0`（AGPL-3.0）发布，围绕 **AstrBot Cloud 插件审核异步与日志规范合规**、**CEP v2 场景画作生成与外框持久展示稳定性**、**手机端局部健康事件同步纠偏**、**静态入口防强缓存脑裂与懒加载自愈**，以及 **桌面与移动端 UI/视觉细节精修** 带来全面加固。

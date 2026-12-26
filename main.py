@@ -226,7 +226,7 @@ else:
     )
 
 PLUGIN_NAME = "astrbot_plugin_map_companion"
-PLUGIN_VERSION = "1.3.1"
+PLUGIN_VERSION = "1.3.2"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
 
 _CONFIG_KEY_TO_SECTION_CACHE: dict[str, str] | None = None
@@ -1348,7 +1348,8 @@ class MapCompanionPlugin(Star):
             except Exception as exc:
                 logger.debug("Background HD GeoJSON metadata prewarm skipped: %s", type(exc).__name__)
 
-        if self._hd_geo_prewarm_task is None or self._hd_geo_prewarm_task.done():
+        hd_task = getattr(self, "_hd_geo_prewarm_task", None)
+        if hd_task is None or hd_task.done():
             self._hd_geo_prewarm_task = asyncio.create_task(_bg_prewarm_hd_geo())
         if not pure_text_boot and bool(self.service.config.get("enable_standalone_server", True)):
             try:
@@ -1402,11 +1403,11 @@ class MapCompanionPlugin(Star):
             return
         if _ACTIVE_EXTENSION_API is self.extension_api:
             _ACTIVE_EXTENSION_API = None
-        retry_task = self._companion_retry_task
+        retry_task = getattr(self, "_companion_retry_task", None)
         self._companion_retry_task = None
-        backfill_task = self._companion_backfill_task
+        backfill_task = getattr(self, "_companion_backfill_task", None)
         self._companion_backfill_task = None
-        prewarm_task = self._hd_geo_prewarm_task
+        prewarm_task = getattr(self, "_hd_geo_prewarm_task", None)
         self._hd_geo_prewarm_task = None
         for bg_task in (prewarm_task, retry_task, backfill_task):
             if bg_task is not None and not bg_task.done():

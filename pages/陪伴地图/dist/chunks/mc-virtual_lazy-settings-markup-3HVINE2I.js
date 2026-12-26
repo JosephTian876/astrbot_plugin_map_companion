@@ -1,4 +1,4 @@
-import{a as t}from"./chunk-CIAMFZ4U.js?v=1.3.1";var n={};t(n,{SETTINGS_MODAL_MARKUP:()=>e});var e=`    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+import{a as t}from"./chunk-4ZEJ3WGZ.js?v=1.3.2";var n={};t(n,{SETTINGS_MODAL_MARKUP:()=>e});var e=`    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="mc-modal mc-modal-card mc-modal-wide">
         <div class="mc-modal-head mc-modal-header">
           <h2 id="settings-title">\u2699\uFE0F \u5916\u89C2\u4E3B\u9898\u3001\u5730\u56FE\u6A21\u5F0F\u4E0E\u4E2A\u6027\u8BBE\u7F6E</h2>
@@ -314,6 +314,16 @@ import{a as t}from"./chunk-CIAMFZ4U.js?v=1.3.1";var n={};t(n,{SETTINGS_MODAL_MAR
                   <input type="text" class="mc-input" id="settings-image-model-custom-inline" aria-label="\u72EC\u7ACB\u7ED8\u56FE\u6A21\u578B\u540D\u79F0" placeholder="\u4F8B\u5982 gpt-image-1 \u6216\u4F60\u7684\u81EA\u5B9A\u4E49\u6A21\u578B\u540D" autocomplete="off" hidden />
                   <div class="mc-hint" id="settings-image-model-status" hidden></div>
                 </div>
+              </div>
+              <div class="mc-field mc-companion-route-field" id="settings-companion-route-wrap">
+                <div class="mc-companion-route-head">
+                  <label class="mc-label" for="settings-companion-image-route">\u966A\u4F34\u751F\u56FE\u8DEF\u7EBF\u504F\u597D\uFF08\u8054\u52A8\u966A\u4F34\u4E3B\u63D2\u4EF6\u65F6\u751F\u6548\uFF09</label>
+                  <span class="mc-route-status-pill" id="settings-companion-route-pill" hidden></span>
+                </div>
+                <select class="mc-select" id="settings-companion-image-route">
+                  <option value="">\u8DDF\u968F\u966A\u4F34\u4E3B\u63D2\u4EF6\u5168\u5C40\u751F\u56FE\u961F\u5217\uFF08\u9ED8\u8BA4\uFF09</option>
+                </select>
+                <div class="mc-hint" id="settings-companion-route-hint">\u7559\u7A7A\u9ED8\u8BA4\u8DDF\u968F\u966A\u4F34\u4E3B\u63D2\u4EF6\u5168\u5C40\u961F\u5217\uFF1B\u4E5F\u53EF\u5355\u72EC\u6307\u5B9A NAI\u3001ComfyUI\u3001SD WebUI \u6216\u67D0\u6761\u5728\u7EBF\u751F\u56FE\u7AEF\u70B9\u3002</div>
               </div>
               <div class="mc-hint" id="settings-model-route-note">
                 \u7559\u7A7A\u9879\u5C06\u81EA\u52A8\u9075\u5FAA\u966A\u4F34\u63D2\u4EF6\u4EFB\u52A1\u8DEF\u7531\u4E0E AstrBot \u9ED8\u8BA4\u6A21\u578B\uFF1B\u65E0\u9700\u91CD\u590D\u586B\u5199 API Key\u3002

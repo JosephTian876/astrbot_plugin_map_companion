@@ -1,4 +1,4 @@
-import{a as s}from"./chunk-CIAMFZ4U.js?v=1.3.1";var t={};s(t,{LAZY_VIEW_MARKUP:()=>a});var a=Object.freeze({custom:`            <div class="mc-custom-world-wrap" id="custom-world-root">
+import{a as s}from"./chunk-4ZEJ3WGZ.js?v=1.3.2";var t={};s(t,{LAZY_VIEW_MARKUP:()=>a});var a=Object.freeze({custom:`            <div class="mc-custom-world-wrap" id="custom-world-root">
               <div class="mc-vector-backdrop-bar" id="vector-backdrop-bar">
                 <div class="mc-backdrop-toolbar" role="toolbar" aria-label="\u624B\u7ED8\u5730\u56FE\u5E95\u56FE\u6A21\u5F0F">
                   <button type="button" class="mc-btn mc-btn-sm mc-btn-primary mc-vector-back-btn" id="btn-vector-back-3d" title="\u8FD4\u56DE 3D \u7ACB\u4F53\u5730\u7403\u4E0E\u57CE\u5E02\u5730\u56FE">\u2190 \u8FD4\u56DE 3D \u5730\u56FE</button>
@@ -198,6 +198,19 @@ import{a as s}from"./chunk-CIAMFZ4U.js?v=1.3.1";var t={};s(t,{LAZY_VIEW_MARKUP:(
                       <small id="scene-custom-llm-hint">\u81EA\u52A8\u5C06\u4E2D\u6587\u9700\u6C42\u8F6C\u8BD1\u4E3A\u7EAF\u51C0\u89C6\u89C9\u8BCD\uFF0C\u4E0D\u6CC4\u9732\u5143\u6307\u4EE4</small>
                     </span>
                   </label>
+                  <!-- \u8054\u52A8\u966A\u4F34\u4E3B\u63D2\u4EF6\u65F6\u7684\u72EC\u7ACB\u751F\u56FE\u8DEF\u7EBF\u9009\u62E9\uFF08\u72EC\u7ACB\u6A21\u5F0F\u81EA\u52A8\u9690\u85CF\uFF09 -->
+                  <div class="mc-custom-route-wrap" id="scene-custom-companion-route-wrap" hidden>
+                    <div class="mc-custom-route-head">
+                      <span class="mc-custom-art-label">\u966A\u4F34\u751F\u56FE\u8DEF\u7EBF</span>
+                      <span class="mc-route-status-pill" id="scene-custom-route-pill"></span>
+                    </div>
+                    <div class="mc-custom-llm-inline-row mc-custom-route-row">
+                      <select class="mc-custom-inline-select" id="scene-custom-companion-route" aria-label="\u672C\u6B21\u7ED8\u666F\u966A\u4F34\u751F\u56FE\u8DEF\u7EBF">
+                        <option value="">\u8DDF\u968F\u5730\u56FE\u9ED8\u8BA4 / \u966A\u4F34\u5168\u5C40\u961F\u5217</option>
+                      </select>
+                      <button type="button" class="mc-custom-mini-btn" id="btn-scene-route-set-default" title="\u5C06\u5F53\u524D\u9009\u4E2D\u8DEF\u7EBF\u4FDD\u5B58\u4E3A\u966A\u4F34\u5730\u56FE\u9ED8\u8BA4\u751F\u56FE\u8DEF\u7EBF">\u8BBE\u4E3A\u9ED8\u8BA4</button>
+                    </div>
+                  </div>
                   <!-- \u5C31\u5730\u5207\u6362 T2I \u63D0\u793A\u8BCD\u6DA6\u8272\u6A21\u578B -->
                   <div class="mc-custom-llm-inline-row" id="scene-custom-llm-row-wrap">
                     <select class="mc-custom-inline-select" id="scene-custom-llm-provider" aria-label="\u573A\u666F\u63D0\u793A\u8BCD\u6DA6\u8272\u6A21\u578B">
