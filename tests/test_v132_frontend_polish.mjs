@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,6 +11,16 @@ import {
 } from "../pages/陪伴地图/js/model-settings-panel.js";
 import { buildSceneArtRequestPayload } from "../pages/陪伴地图/js/scene-custom-art-popover.js";
 import { SSE_EVENT_TYPES, routeSseEventToApp } from "../pages/陪伴地图/js/sse-sync-client.js";
+import {
+  CANONICAL_THEMES,
+  EMBED_THEMES,
+  getThemeLabel,
+  isDarkTheme,
+  resolveCanonicalTheme,
+  resolveKnownThemeOrNull,
+  resolveTileStyleTheme,
+} from "../pages/陪伴地图/js/theme-core.js";
+import { parseEmbedParams } from "../pages/陪伴地图/js/mobile-ux-controller.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -109,4 +120,90 @@ test("v1.3.2 SSE subscriptions: step_fog_unlocked & legacy_claimed registered an
   routeSseEventToApp(app, grpStore, { type: "step_fog_unlocked", data: { newly_unlocked: [{ place_name: "私密地点" }] } });
   routeSseEventToApp(app, grpStore, { type: "legacy_claimed", data: { claimed_total: 2 } });
   assert.equal(toasts.length, prevToasts);
+});
+
+function hexToRgb(hex) {
+  const h = String(hex || "").trim().slice(1);
+  const full = h.length === 3 ? h.split("").map((c) => c + c).join("") : h;
+  return [parseInt(full.slice(0, 2), 16), parseInt(full.slice(2, 4), 16), parseInt(full.slice(4, 6), 16)];
+}
+function relLum([r, g, b]) {
+  const ch = [r, g, b].map((v) => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+}
+function contrast(a, b) {
+  const l1 = relLum(hexToRgb(a));
+  const l2 = relLum(hexToRgb(b));
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+test("v1.3.2 WCAG AA contrast (>=4.5:1 across all 8 themes) & walnut zero vertical lines", () => {
+  const tokensCss = fs.readFileSync(path.join(PAGE_DIR, "styles", "tokens.css"), "utf8");
+  const allThemes = ["dawn", "courtyard", "dusk", "night", "walnut", "contrast", "botanical", "botanical_dark"];
+  for (const name of allThemes) {
+    const m = tokensCss.match(new RegExp(`\\[data-theme="${name}"\\][^{]*\\{([\\s\\S]*?)\\n\\}`, "m"));
+    assert.ok(m, `Missing [data-theme="${name}"] block`);
+    const v = {};
+    for (const [, k, val] of m[1].matchAll(/(--mc-[a-z0-9-]+)\s*:\s*([^;]+);/g)) v[k] = val.trim();
+    for (const bgKey of ["--mc-surface", "--mc-surface-soft", "--mc-canvas"]) {
+      for (const fgKey of [
+        "--mc-text", "--mc-text-strong", "--mc-text-soft", "--mc-text-faint",
+        "--mc-accent", "--mc-accent-ink", "--mc-ok", "--mc-ok-ink",
+        "--mc-warn", "--mc-warn-ink", "--mc-risk", "--mc-risk-ink",
+      ]) {
+        const r = contrast(v[fgKey], v[bgKey]);
+        assert.ok(r >= 4.5, `${name}: ${fgKey}(${v[fgKey]}) on ${bgKey}(${v[bgKey]}) = ${r.toFixed(2)} < 4.5`);
+      }
+    }
+    const rSolidOn = contrast(v["--mc-on-solid"], v["--mc-accent-solid"]);
+    const rSolidSurf = contrast(v["--mc-accent-solid"], v["--mc-surface"]);
+    assert.ok(rSolidOn >= 4.5, `${name}: --mc-on-solid on --mc-accent-solid = ${rSolidOn.toFixed(2)} < 4.5`);
+    assert.ok(rSolidSurf >= 4.5, `${name}: --mc-accent-solid on --mc-surface = ${rSolidSurf.toFixed(2)} < 4.5`);
+    if (name === "walnut" || name === "courtyard") {
+      assert.equal(v["--mc-paper-pattern"], "none", `${name} must have --mc-paper-pattern: none (zero vertical lines)`);
+    }
+  }
+});
+
+test("v1.3.2 theme-core botanical & botanical_dark registration + Android embed sync", () => {
+  assert.equal(CANONICAL_THEMES.length, 6);
+  assert.deepEqual(EMBED_THEMES.map((t) => t.id), ["botanical", "botanical_dark"]);
+  assert.equal(resolveCanonicalTheme("botanical"), "botanical");
+  assert.equal(resolveCanonicalTheme("botanical_dark"), "botanical_dark");
+  assert.equal(resolveKnownThemeOrNull("botanical"), "botanical");
+  assert.equal(resolveKnownThemeOrNull("botanical_dark"), "botanical_dark");
+  assert.equal(isDarkTheme("botanical"), false);
+  assert.equal(isDarkTheme("botanical_dark"), true);
+  assert.equal(resolveTileStyleTheme("botanical"), "courtyard_sage");
+  assert.equal(resolveTileStyleTheme("botanical_dark"), "starlight_blueprint");
+  assert.ok(getThemeLabel("botanical") && getThemeLabel("botanical_dark"));
+
+  const pBot = parseEmbedParams("?embed=android&theme=botanical");
+  assert.equal(pBot.themeParam, "botanical");
+  assert.equal(pBot.locksEmbedTheme, true);
+  const pBotDark = parseEmbedParams("?embed=android&theme=botanical_dark");
+  assert.equal(pBotDark.themeParam, "botanical_dark");
+  assert.equal(pBotDark.locksEmbedTheme, true);
+});
+
+test("v1.3.2 mobile-responsive.css: all 8 audited interactive controls enforce >=44px touch targets", () => {
+  const mobCss = fs.readFileSync(path.join(PAGE_DIR, "css", "mobile-responsive.css"), "utf8");
+  const checks = [
+    [":root[data-embed=\"android\"] .mc-embed-menu-btn", /:root\[data-embed="android"\]\s+\.mc-embed-menu-btn\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/],
+    [".mc-triad-btn", /:root\.mc-mobile-ui\s+\.mc-triad-btn[\s\S]*?height:\s*44px;\s*min-height:\s*44px;/],
+    [".mc-m-webgl-banner-close", /\.mc-m-webgl-banner-close\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px;/],
+    ["short rail .mc-m-rail-btn", /#view-map\[data-rail-layout="short"\]\s+#mc-mobile-map-rail\s+\.mc-m-rail-btn\s*\{[^}]*height:\s*44px;\s*min-height:\s*44px;/],
+    ["#btn-vn-expand", /#view-scene\s+#btn-vn-expand\s*\{[^}]*min-width:\s*44px;\s*min-height:\s*44px;/],
+    ["#scene-art-split-pill", /#scene-art-split-pill\s*\{[^}]*height:\s*44px;\s*min-height:\s*44px;/],
+    ["#btn-scene-generate-art", /#btn-scene-generate-art\s*\{[^}]*height:\s*44px;\s*min-height:\s*44px;/],
+    ["#btn-scene-custom-art-trigger", /#btn-scene-custom-art-trigger\s*\{[^}]*height:\s*44px;[^}]*width:\s*44px;/],
+    ["#btn-mobile-scene-more", /#btn-mobile-scene-more\s*\{[^}]*width:\s*44px;\s*height:\s*44px;/],
+    ["#btn-embed-scene-menu", /#btn-embed-scene-menu\s*\{[^}]*width:\s*44px;\s*height:\s*44px;/],
+  ];
+  for (const [label, re] of checks) {
+    assert.match(mobCss, re, `Mobile touch target < 44px for ${label}`);
+  }
 });

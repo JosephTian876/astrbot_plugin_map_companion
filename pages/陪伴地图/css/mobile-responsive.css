@@ -139,16 +139,17 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  min-width: 30px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0;
   margin-left: 4px;
   border-radius: var(--mc-r-control);
   border: 1px solid var(--mc-line);
   background: var(--mc-surface-soft);
   color: var(--mc-text-strong);
-  font-size: 14px;
+  font-size: 16px;
   line-height: 1;
   cursor: pointer;
   flex-shrink: 0;
@@ -278,8 +279,8 @@
   flex: 1 1 auto;
   min-width: 0;
   max-width: 248px;
-  height: 36px;
-  padding: 3px;
+  height: 44px;
+  padding: 2px;
   gap: 2px;
   border-radius: var(--mc-r-track);
 }
@@ -289,8 +290,8 @@
   position: relative;
   flex: 1 1 0;
   min-width: 44px;
-  height: 30px;
-  min-height: 30px;
+  height: 44px;
+  min-height: 44px;
   padding: 0 8px;
   border-radius: var(--mc-r-control);
   font-size: 12.5px;
@@ -1083,13 +1084,18 @@
 :root.mc-mobile-ui .mc-m-webgl-banner-close,
 :root[data-embed="android"] .mc-m-webgl-banner-close {
   flex-shrink: 0;
-  width: 24px;
-  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   border-radius: var(--mc-r-sm);
   border: 0;
   background: rgba(0, 0, 0, 0.08);
   color: inherit;
-  font-size: 12px;
+  font-size: 14px;
   cursor: pointer;
 }
 
@@ -1598,8 +1604,8 @@
   gap: 5px;
 }
 #view-map[data-rail-layout="short"] #mc-mobile-map-rail .mc-m-rail-btn {
-  height: 38px;
-  min-height: 38px;
+  height: 44px;
+  min-height: 44px;
 }
 
 /* 底部极简比例尺 + 非侵入式离线重连胶囊 + 旋转时浮现的迷你指南针 */
@@ -1835,8 +1841,11 @@
 }
 :root.mc-mobile-ui #btn-vn-expand {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  min-height: 34px;
+  min-width: 44px;
+  min-height: 44px;
 }
 
 :root.mc-mobile-ui .mc-mobile-sheet.is-hidden,
@@ -2302,7 +2311,8 @@
 
 :root.mc-mobile-ui #scene-art-split-pill,
 :root[data-embed="android"] #scene-art-split-pill {
-  height: 36px;
+  height: 44px;
+  min-height: 44px;
   border-radius: var(--mc-r-md);
   flex-shrink: 0;
   display: inline-flex;
@@ -2312,9 +2322,10 @@
 
 :root.mc-mobile-ui #btn-scene-generate-art,
 :root[data-embed="android"] #btn-scene-generate-art {
-  height: 36px;
-  min-height: 36px;
-  padding: 0 10px;
+  height: 44px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 11px;
   font-size: 12px;
   border-radius: 0;
   white-space: nowrap;
@@ -2324,10 +2335,10 @@
 
 :root.mc-mobile-ui #btn-scene-custom-art-trigger,
 :root[data-embed="android"] #btn-scene-custom-art-trigger {
-  height: 36px;
-  min-height: 36px;
-  width: 32px;
-  min-width: 32px;
+  height: 44px;
+  min-height: 44px;
+  width: 44px;
+  min-width: 44px;
   padding: 0;
   border-radius: 0;
   display: inline-flex;
@@ -2356,8 +2367,8 @@
 
   :root.mc-mobile-ui #btn-scene-custom-art-trigger,
   :root[data-embed="android"] #btn-scene-custom-art-trigger {
-    width: 30px;
-    min-width: 30px;
+    width: 44px;
+    min-width: 44px;
   }
 }
 
@@ -2365,10 +2376,10 @@
 :root[data-embed="android"] #btn-mobile-scene-more {
   position: relative;
   display: inline-flex;
-  width: 36px;
-  height: 36px;
-  min-width: 36px;
-  min-height: 36px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0;
   border-radius: var(--mc-r-md);
   align-items: center;
@@ -2383,14 +2394,14 @@
 :root[data-embed="android"] #btn-mobile-scene-more::before {
   content: "";
   position: absolute;
-  inset: -4px;
+  inset: 0;
 }
 
 :root[data-embed="android"] #btn-embed-scene-menu {
-  width: 36px;
-  height: 36px;
-  min-width: 36px;
-  min-height: 36px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   margin-left: 0;
   border-radius: var(--mc-r-md);
   background: rgba(20, 25, 34, 0.62);
@@ -2797,9 +2808,13 @@
 :root.mc-mobile-ui #view-scene #btn-vn-expand,
 :root[data-embed="android"] #view-scene #btn-vn-expand {
   flex-shrink: 0;
-  min-height: 24px;
-  padding: 2px 7px;
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 10px;
+  font-size: 12px;
   border-radius: var(--mc-r-pill);
 }
 
@@ -3826,27 +3841,27 @@
 
   :root.mc-mobile-ui .mc-triad,
   :root[data-embed="android"] .mc-triad {
-    height: 36px;
+    height: 44px;
   }
 
   :root.mc-mobile-ui .mc-triad-btn,
   :root[data-embed="android"] .mc-triad-btn {
-    height: 30px;
-    min-height: 30px;
+    height: 44px;
+    min-height: 44px;
     font-size: 12px;
   }
 
   :root.mc-mobile-ui .mc-brand,
   :root[data-embed="android"] .mc-brand {
-    max-width: 36px;
+    max-width: 44px;
   }
 
   :root.mc-mobile-ui .mc-brand-mark,
   :root[data-embed="android"] .mc-brand-mark {
-    width: 36px;
-    height: 36px;
-    min-width: 36px;
-    min-height: 36px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
     padding: 3px;
   }
 
@@ -3854,10 +3869,10 @@
   :root.mc-mobile-ui #btn-mobile-overflow,
   :root[data-embed="android"] #btn-open-global-search,
   :root[data-embed="android"] #btn-mobile-overflow {
-    width: 36px;
-    height: 36px;
-    min-width: 36px;
-    min-height: 36px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
   }
 
   :root.mc-mobile-ui .mc-m-mode-bar,

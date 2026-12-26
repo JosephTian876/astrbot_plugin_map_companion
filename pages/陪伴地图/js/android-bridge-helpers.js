@@ -101,6 +101,7 @@ export function applyNativeThemeAndPalette(
         app.ecosystemBridge.applySyncedTheme(resolved, { persist: false, broadcast: false, crossfade: true });
       } else {
         root.dataset.theme = resolved;
+        root.dataset.mapTheme = resolved;
       }
     }
   }

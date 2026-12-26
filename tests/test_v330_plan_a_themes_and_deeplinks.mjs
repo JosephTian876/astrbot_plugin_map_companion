@@ -172,9 +172,9 @@ test("Plan A 6-Theme Parity: all 6 canonical themes declared in tokens.css with 
   const themes = parseAllThemeSelectors(css);
 
   const expectedExact = {
-    dawn: { canvas: "#f4f1ea", surface: "#fffdf8", text: "#3b3730", strong: "#282520", accent: "#9a6f45", focus: "#896540", scheme: "light" },
-    courtyard: { canvas: "#eef3ec", surface: "#fdfefb", text: "#333a33", strong: "#212822", accent: "#4a7c50", focus: "#46754c", scheme: "light" },
-    dusk: { canvas: "#faf1e8", surface: "#fffaf4", text: "#453831", strong: "#312721", accent: "#b85f42", focus: "#a7553b", scheme: "light" },
+    dawn: { canvas: "#f4f1ea", surface: "#fffdf8", text: "#3b3730", strong: "#282520", accent: "#875f39", focus: "#896540", scheme: "light" },
+    courtyard: { canvas: "#eef3ec", surface: "#fdfefb", text: "#333a33", strong: "#212822", accent: "#437149", focus: "#46754c", scheme: "light" },
+    dusk: { canvas: "#faf1e8", surface: "#fffaf4", text: "#453831", strong: "#312721", accent: "#a24d32", focus: "#a7553b", scheme: "light" },
     night: { canvas: "#15171f", surface: "#22252f", text: "#e5e6ec", strong: "#f5f5f9", accent: "#93a8d8", focus: "#93a8d8", scheme: "dark" },
     walnut: { canvas: "#1d1a16", surface: "#2a2620", text: "#e8e2d6", strong: "#f5f0e6", accent: "#b5926a", focus: "#b5926a", scheme: "dark" },
     contrast: { canvas: "#ffffff", surface: "#ffffff", text: "#000000", strong: "#000000", accent: "#0033cc", focus: "#0033cc", scheme: "light" },

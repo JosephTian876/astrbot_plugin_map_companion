@@ -274,8 +274,8 @@
   --mc-text-faint: #726d65;
   --mc-text-invert: #fffdf8;
 
-  --mc-accent: #9a6f45;
-  --mc-accent-hover: #7d5936;
+  --mc-accent: #875f39;
+  --mc-accent-hover: #714e2e;
   --mc-accent-quiet: #f2e8d9;
   --mc-accent-ink: #7a5636;
   --mc-accent-solid: #8a6540;
@@ -286,13 +286,13 @@
   --mc-line: rgba(120, 105, 85, 0.16);
   --mc-line-firm: rgba(120, 105, 85, 0.28);
 
-  --mc-ok: #5f7f52;
+  --mc-ok: #4f6e44;
   --mc-ok-quiet: #eaf0e3;
   --mc-ok-ink: #4e6a43;
-  --mc-warn: #a8802f;
+  --mc-warn: #835e15;
   --mc-warn-quiet: #f8efda;
-  --mc-warn-ink: #87661f;
-  --mc-risk: #a86055;
+  --mc-warn-ink: #725110;
+  --mc-risk: #965147;
   --mc-risk-quiet: #f7e9e5;
   --mc-risk-ink: #8a4c43;
 
@@ -387,8 +387,8 @@
   --mc-text-faint: #687068;
   --mc-text-invert: #fdfefb;
 
-  --mc-accent: #4a7c50;
-  --mc-accent-hover: #3a6540;
+  --mc-accent: #437149;
+  --mc-accent-hover: #355d3b;
   --mc-accent-quiet: #e6efe4;
   --mc-accent-ink: #3b6541;
   --mc-accent-solid: #46754c;
@@ -399,12 +399,12 @@
   --mc-line: rgba(74, 90, 74, 0.14);
   --mc-line-firm: rgba(74, 90, 74, 0.26);
 
-  --mc-ok: #4a7c50;
+  --mc-ok: #437149;
   --mc-ok-quiet: #e4efe2;
   --mc-ok-ink: #3b6541;
-  --mc-warn: #9c7422;
+  --mc-warn: #815d13;
   --mc-warn-quiet: #f7f0dc;
-  --mc-warn-ink: #7d5c17;
+  --mc-warn-ink: #6e4e0e;
   --mc-risk: #a5524a;
   --mc-risk-quiet: #f7e9e6;
   --mc-risk-ink: #874139;
@@ -498,8 +498,8 @@
   --mc-text-faint: #796b64;
   --mc-text-invert: #fffaf4;
 
-  --mc-accent: #b85f42;
-  --mc-accent-hover: #9b4b32;
+  --mc-accent: #a24d32;
+  --mc-accent-hover: #893f27;
   --mc-accent-quiet: #fae5da;
   --mc-accent-ink: #964b33;
   --mc-accent-solid: #a8553b;
@@ -510,12 +510,12 @@
   --mc-line: rgba(120, 88, 70, 0.16);
   --mc-line-firm: rgba(120, 88, 70, 0.28);
 
-  --mc-ok: #5b7f5c;
+  --mc-ok: #496d4a;
   --mc-ok-quiet: #e9f0e5;
   --mc-ok-ink: #4a6a4b;
-  --mc-warn: #a8792b;
+  --mc-warn: #865e17;
   --mc-warn-quiet: #f9eed8;
-  --mc-warn-ink: #89601d;
+  --mc-warn-ink: #745011;
   --mc-risk: #ab4f45;
   --mc-risk-quiet: #fae7e4;
   --mc-risk-ink: #8d3f36;
@@ -614,9 +614,9 @@
   --mc-accent-hover: #7b92c8;
   --mc-accent-quiet: #252a3a;
   --mc-accent-ink: #b3c3e8;
-  --mc-accent-solid: #61749f;
-  --mc-accent-solid-hover: #51638d;
-  --mc-on-solid: #ffffff;
+  --mc-accent-solid: #8fa6dc;
+  --mc-accent-solid-hover: #a6b9e6;
+  --mc-on-solid: #111521;
   --mc-brand: #8b9ed0;
 
   --mc-line: rgba(255, 255, 255, 0.10);
@@ -722,9 +722,9 @@
   --mc-accent-hover: #c8a67f;
   --mc-accent-quiet: #332c22;
   --mc-accent-ink: #d0b28e;
-  --mc-accent-solid: #8a6c4a;
-  --mc-accent-solid-hover: #785c3d;
-  --mc-on-solid: #ffffff;
+  --mc-accent-solid: #c29e74;
+  --mc-accent-solid-hover: #d2b28b;
+  --mc-on-solid: #18140f;
   --mc-brand: #aa8a63;
 
   --mc-line: rgba(232, 226, 214, 0.12);
@@ -749,8 +749,7 @@
   --mc-shadow-lift: 0 14px 32px rgba(0, 0, 0, 0.48);
 
   --mc-heading-font: "FangSong", "STSong", "Songti SC", var(--mc-font-serif);
-  --mc-paper-pattern:
-    repeating-linear-gradient(90deg, transparent 0 79px, rgba(181, 146, 106, 0.05) 79px 80px);
+  --mc-paper-pattern: none;
   --mc-paper-size: auto;
 
   --mc-map-ocean: #161411;
@@ -938,6 +937,7 @@
    已以选择器别名并入上述 6 套官方主题块，零冗余复制。
    ============================================================================ */
 :root:where([data-embed="android"][data-embed-theme="dark"]),
+:root[data-map-theme="botanical_dark"],
 :root[data-theme="botanical_dark"],
 [data-theme="botanical_dark"] {
   color-scheme: dark;
@@ -958,19 +958,21 @@
   --mc-accent-hover: #96dfb8;
   --mc-accent-quiet: #1b342a;
   --mc-accent-ink: #a2e3bf;
-  --mc-accent-solid: #2d6a4f;
-  --mc-accent-solid-hover: #387f60;
-  --mc-on-solid: #f6f8f5;
+  --mc-accent-solid: #7fd1a5;
+  --mc-accent-solid-hover: #96dfb8;
+  --mc-on-solid: #0c1613;
   --mc-brand: #7fd1a5;
   --mc-focus: #7fd1a5;
   --mc-line: rgba(127, 209, 165, 0.14);
   --mc-line-firm: rgba(127, 209, 165, 0.26);
-  --mc-ok: #7fd1a5;
-  --mc-ok-quiet: #163026;
-  --mc-ok-ink: #a2e3bf;
+  --mc-ok: #7fd1a5; --mc-ok-quiet: #163026; --mc-ok-ink: #a2e3bf;
+  --mc-warn: #e0b667; --mc-warn-quiet: #2b2615; --mc-warn-ink: #edd093;
+  --mc-risk: #e0929a; --mc-risk-quiet: #301c20; --mc-risk-ink: #edb0b6;
+  --mc-paper-pattern: none; --mc-paper-size: auto;
 }
 
 :root:where([data-embed="android"][data-embed-theme="light"]),
+:root[data-map-theme="botanical"],
 :root[data-theme="botanical"],
 [data-theme="botanical"] {
   color-scheme: light;
@@ -998,9 +1000,10 @@
   --mc-focus: #2d6a4f;
   --mc-line: rgba(45, 106, 79, 0.16);
   --mc-line-firm: rgba(45, 106, 79, 0.28);
-  --mc-ok: #2d6a4f;
-  --mc-ok-quiet: #e3f0e8;
-  --mc-ok-ink: #1e4d38;
+  --mc-ok: #2d6a4f; --mc-ok-quiet: #e3f0e8; --mc-ok-ink: #1e4d38;
+  --mc-warn: #815d13; --mc-warn-quiet: #f7f0dc; --mc-warn-ink: #6e4e0e;
+  --mc-risk: #9e4842; --mc-risk-quiet: #f7e9e6; --mc-risk-ink: #823832;
+  --mc-paper-pattern: none; --mc-paper-size: auto;
 }
 }
 
@@ -1082,7 +1085,7 @@ p { margin: 0; }
 ) { border-width: 2px; border-color: var(--mc-hud-glass-border); }
 
 /* 深色主题 & 暗色底图（卫星/夜景/太空）平滑切深色磨砂玻璃 HUD，主色仍遵循当前主题令牌 */
-:root[data-map-theme="night"], :root[data-map-theme="walnut"],
+:root[data-map-theme="night"], :root[data-map-theme="walnut"], :root[data-map-theme="botanical_dark"],
 :root[data-theme="night"], :root[data-theme="walnut"], :root[data-theme="starlight_blueprint"],
 :root[data-theme="midnight_ink"], :root:not([data-map-theme])[data-theme="dark"], :root[data-theme="walnut_study"],
 :root[data-theme="botanical_dark"], :root:where([data-embed="android"][data-embed-theme="dark"]),

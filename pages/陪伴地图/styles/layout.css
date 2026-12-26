@@ -340,7 +340,7 @@
   text-underline-offset: 2px;
   cursor: pointer;
 }
-.mc-inline-link-btn:hover { color: var(--mc-accent-solid); }
+.mc-inline-link-btn:hover { color: var(--mc-accent-ink); }
 
 /* 首屏角色卡内进行中日程横幅 */
 .mc-active-schedule-banner {
