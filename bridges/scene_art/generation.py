@@ -285,11 +285,13 @@ class SceneArtGenerationMixin:
         today_outfit = self._read_today_outfit(controller)
         room_visual_details = self._read_current_room_visual_details(snap)
 
+        eff_comp_route = str(companion_image_route or preferred_route or "").strip()
         refined_note = ""
         used_llm_refine = False
         refine_status = "not_needed"
         refine_warning = ""
         used_provider_id = ""
+        direct_cjk_fallback = False
         if clean_prompt_override:
             prompt = clean_prompt_override
             refine_status = "skipped"
@@ -326,22 +328,34 @@ class SceneArtGenerationMixin:
                 override_lighting = bool(rinfo.get("overrides_lighting"))
                 override_framing = bool(rinfo.get("overrides_framing"))
 
-                # NEVER silently send raw CJK or silently reuse cached art when LLM refuses or fails!
+                # Only block raw CJK on English-tag-only models (NAI / SD WebUI / ComfyUI).
+                # Chinese-capable online multimodal endpoints gracefully fall back to direct prompt + reference images.
                 if _CJK_RE.search(clean_custom_note) and refine_status in ("refused", "failed", "unavailable"):
-                    return {
-                        "ok": False,
-                        "code": f"llm_refine_{refine_status}",
-                        "mode": eff_mode,
-                        "prompt_mode": eff_prompt_mode,
-                        "custom_note": clean_custom_note,
-                        "llm_refined": False,
-                        "llm_refine_status": refine_status,
-                        "llm_refine_warning": refine_warning,
-                        "llm_provider_used": used_provider_id,
-                        "suggested_actions": ["switch_prompt_llm"],
-                        "scene_art": self.get_scene_art_info(snap, include_data_url=False),
-                        "message": refine_warning,
-                    }
+                    chinese_capable = await asyncio.to_thread(
+                        self._is_chinese_capable_image_target,
+                        role_id=rid,
+                        preferred_route=eff_comp_route,
+                    )
+                    if chinese_capable:
+                        direct_cjk_fallback = True
+                        refined_note = ""
+                        refine_status = f"{refine_status}_direct_fallback"
+                        refine_warning = "提示词润色模型未返回英文转译，已直接按你的中文描述结合形象参考图继续绘景。"
+                    else:
+                        return {
+                            "ok": False,
+                            "code": f"llm_refine_{refine_status}",
+                            "mode": eff_mode,
+                            "prompt_mode": eff_prompt_mode,
+                            "custom_note": clean_custom_note,
+                            "llm_refined": False,
+                            "llm_refine_status": refine_status,
+                            "llm_refine_warning": refine_warning,
+                            "llm_provider_used": used_provider_id,
+                            "suggested_actions": ["switch_prompt_llm"],
+                            "scene_art": await self.get_scene_art_info_async(snap, include_data_url=False),
+                            "message": refine_warning,
+                        }
             prompt = self._compose_scene_prompt(
                 snap,
                 appearance_hint=appearance,
@@ -360,7 +374,6 @@ class SceneArtGenerationMixin:
         backend_extra: dict[str, Any] = {}
         if clean_negative:
             backend_extra["negative_prompt"] = clean_negative
-        eff_comp_route = str(companion_image_route or preferred_route or "").strip()
         if eff_comp_route:
             backend_extra["preferred_route"] = eff_comp_route
 
@@ -800,6 +813,9 @@ class SceneArtGenerationMixin:
         else:
             done_msg = f"已通过「{backend_name}」完成此刻场景{action_word}！"
 
+        if direct_cjk_fallback:
+            done_msg = f"{done_msg}（已直接按你的中文描述结合参考图绘景）"
+
         return {
             "ok": True,
             "cached": False,
@@ -816,6 +832,8 @@ class SceneArtGenerationMixin:
             "negative_prompt": clean_negative,
             "llm_refined": used_llm_refine,
             "llm_refine_status": refine_status,
+            **({"llm_refine_warning": refine_warning} if refine_warning else {}),
+            "direct_cjk_fallback": direct_cjk_fallback,
             "llm_provider_used": used_provider_id,
             "prompt_used": prompt,
             "save_to_companion_album": want_companion_album,

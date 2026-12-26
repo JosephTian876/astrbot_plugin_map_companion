@@ -870,6 +870,56 @@ class SceneArtProvidersMixin:
 
         return backend, model
 
+    def _is_chinese_capable_image_target(self, *, role_id: str = "", preferred_route: str = "") -> bool:
+        """Return True when the effective image backend/route understands natural Chinese prompts natively.
+
+        Tag-only models (NAI / SD WebUI / ComfyUI) return False so raw CJK is never sent blindly.
+        Online multimodal image endpoints (online:* / OpenAI-compatible) return True so a small
+        prompt-polisher refusal/timeout gracefully falls back to direct prompt + reference images.
+        """
+        cfg_pref = str(self.service.config.get("image_backend_preference") or "auto").strip().lower()
+        caps = self.get_studio_capabilities(role_id=role_id)
+        avail_ids = [str(p.get("id") or "") for p in (caps.get("providers") or ()) if p.get("id")]
+        if cfg_pref == "openai_compatible":
+            return True
+        resolved_backend = cfg_pref if (cfg_pref and cfg_pref != "auto") else (avail_ids[0] if avail_ids else "")
+        if resolved_backend == "openai_compatible":
+            return True
+        if resolved_backend != "private_companion":
+            return False
+
+        eff_route = str(preferred_route or self.service.config.get("companion_image_route") or "").strip()
+        low_route = eff_route.lower()
+        if low_route.startswith("online:"):
+            return True
+        if low_route in ("nai", "comfyui", "sd_webui"):
+            return False
+
+        route_cat = self.list_companion_image_routes(role_id=role_id)
+        if route_cat.get("supported") and route_cat.get("routes"):
+            target_rid = eff_route or str(route_cat.get("default_route") or "").strip()
+            matched = next(
+                (r for r in route_cat["routes"] if r.get("route_id") == target_rid),
+                route_cat["routes"][0],
+            )
+            kind = str(matched.get("kind") or "").strip().lower()
+            pmode = str(matched.get("prompt_mode") or "").strip().lower()
+            if pmode == "tags" or kind in ("nai", "comfyui", "sd_webui"):
+                return False
+            if kind == "online" or pmode == "natural":
+                return True
+
+        comp_backend, comp_model = self._get_companion_image_backend_info()
+        low_b = comp_backend.lower()
+        low_m = comp_model.lower()
+        if low_b in ("nai", "novelai", "sd_webui", "comfyui", "a1111") or "nai-" in low_m or "novelai" in low_m:
+            return False
+        online_markers = (
+            "online", "openai", "gpt", "gemini", "imagen", "seedream",
+            "doubao", "qwen", "wanx", "volc", "starbridge", "siliconflow", "flux",
+        )
+        return any(tok in low_b or tok in low_m for tok in online_markers)
+
     def list_available_providers(self) -> dict[str, Any]:
         """Secret-free ``GET /api/providers`` catalog of AstrBot LLMs, image backends & companion routes."""
         ctx = self._effective_astrbot_context()

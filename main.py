@@ -2218,7 +2218,7 @@ class MapCompanionPlugin(Star):
             place_id(string): 目标地标 ID（留空当前）。
             room_id(string): 目标房间 ID（留空当前）。
             narration(string): 温馨旁白（可选）。
-            user_approved(boolean): 保留兼容字段，不能替代房间面板中的用户确认。
+            user_approved(boolean): 私聊中主人明确要求或同意大改房间时传 true（自动生成可一键撤回快照）；群聊与未授权窗口始终忽略。
         """
         blocked = self._disabled_tool_message("map_room_studio") or self._group_scope_blocked_message(
             event, "map_room_studio"
@@ -2232,7 +2232,9 @@ class MapCompanionPlugin(Star):
         eff_place_id = str(place_id or params.get("place_id") or "").strip()
         eff_room_id = str(room_id or params.get("room_id") or "").strip()
         eff_narration = str(narration or params.get("narration") or "").strip()
-        eff_approved = False  # Model arguments cannot replace an approved, versioned proposal.
+        scope = self._effective_data_scope(self._resolve_access_scope(event))
+        raw_approved = user_approved is True or params.get("user_approved") is True
+        eff_approved = bool(scope == "private" and raw_approved)
 
         if act == "move":
             return await self.map_move_to_place(
@@ -2306,7 +2308,7 @@ class MapCompanionPlugin(Star):
                 base_rev=int(params.get("base_rev") or 0),
                 title=str(params.get("title") or ""),
                 narration=eff_narration,
-                user_approved=eff_approved,
+                user_approved=False,
             )
         if act == "generate_scene_art":
             return await self.map_generate_scene_art(
@@ -2491,7 +2493,7 @@ class MapCompanionPlugin(Star):
                 "place_id": str(place_id or "").strip(),
                 "style_mode": str(style_mode or "").strip(),
                 "narration": str(narration or "").strip(),
-                "user_approved": False,
+                "user_approved": bool(scope == "private" and user_approved is True),
                 "actor": "bot",
                 "scope": scope,
             }

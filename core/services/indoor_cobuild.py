@@ -539,7 +539,8 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
             raise ValueError("目标房间已变更，请重新选择。")
         narration = str(payload.get("narration") or "").strip()[:240]
         base_rev = int(payload["base_rev"]) if payload.get("base_rev") not in (None, "") else None
-        user_approved = _proposal is not None
+        req_scope = str(payload.get("scope") or "private").strip().lower()
+        user_approved = (_proposal is not None) or (req_scope == "private" and payload.get("user_approved") is True)
         if _proposal is not None:
             if int(_proposal["base_rev"]) != space.layout_rev:
                 return {"ok": False, "applied": False, "conflict": True, "current_rev": space.layout_rev,

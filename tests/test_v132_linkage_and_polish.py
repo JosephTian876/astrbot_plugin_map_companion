@@ -318,3 +318,174 @@ async def test_snapshot_mapper_mood_fallback_appearance_hint_and_async_cep_lease
         assert tok == "async-lease-tok-132"
     finally:
         svc.close()
+
+
+@pytest.mark.asyncio
+async def test_owner_private_room_remodel_allowed_with_undo_while_group_and_unapproved_stay_safe(tmp_path: Path) -> None:
+    from unittest.mock import patch
+    import main as map_main
+
+    class _FakePersonaMgr:
+        async def resolve_selected_persona(self, *, umo: str = "", platform_name: str = ""):
+            return "persona_owner", None, None
+
+    class _FakeCtx:
+        persona_manager = _FakePersonaMgr()
+
+        def get_config(self):
+            return {"admins_id": ["owner_1"]}
+
+        def register_web_api(self, *args, **kwargs):
+            pass
+
+    with patch.object(map_main.StarTools, "get_data_dir", return_value=str(tmp_path / "map_data")):
+        plugin = map_main.MapCompanionPlugin(
+            context=_FakeCtx(),
+            config={
+                "enable_online_routing": False,
+                "enable_companion_bridge": True,
+                "owner_user_ids": ["owner_1"],
+            },
+        )
+    svc = plugin.service
+
+    class _FakeEvent:
+        def __init__(self, sender: str, group: str = "") -> None:
+            self._sender = sender
+            self._group = group
+            self.unified_msg_origin = f"qq:{'GroupMessage' if group else 'FriendMessage'}:{group or sender}"
+
+        def get_sender_id(self) -> str:
+            return self._sender
+
+        def get_self_id(self) -> str:
+            return "bot_owner_1"
+
+        def get_group_id(self) -> str:
+            return self._group
+
+        def get_platform_name(self) -> str:
+            return "qq"
+
+        def is_private_chat(self) -> bool:
+            return not self._group
+
+        def is_admin(self) -> bool:
+            return self._sender == "owner_1"
+
+    try:
+        owner_dm = _FakeEvent("owner_1")
+        group_ev = _FakeEvent("owner_1", group="grp_999")
+
+        # 1. Autonomous major remodel (user_approved=False) STILL creates a pending proposal
+        out_unapproved = await plugin.map_room_studio(
+            owner_dm,
+            action="cobuild",
+            params_json=json.dumps({"operations": [{"op": "set_room_style", "house_style": "loft"}]}),
+            user_approved=False,
+        )
+        assert "待确认装修提案" in out_unapproved
+
+        # 2. Explicit owner private remodel (user_approved=True) applies cleanly with undoable revision snapshot!
+        out_approved = await plugin.map_room_studio(
+            owner_dm,
+            action="cobuild",
+            params_json=json.dumps({"operations": [{"op": "set_room_style", "house_style": "washitsu"}]}),
+            user_approved=True,
+        )
+        assert "已完成房间共创" in out_approved
+        hist = svc.list_room_history()
+        assert hist["count"] >= 2
+
+        # 3. Direct map_cobuild_room(user_approved=True) in private owner chat also applies cleanly
+        out_direct = await plugin.map_cobuild_room(
+            owner_dm,
+            operations_json=json.dumps([{"op": "set_room_style", "house_style": "cabin"}]),
+            user_approved=True,
+        )
+        assert "已完成房间共创" in out_direct
+
+        # 4. Group scope stays strictly blocked even with user_approved=True
+        out_group = await plugin.map_room_studio(
+            group_ev,
+            action="cobuild",
+            params_json=json.dumps({"operations": [{"op": "set_room_style", "house_style": "french"}], "user_approved": True}),
+            user_approved=True,
+        )
+        assert "私聊" in out_group or "群" in out_group
+
+        # 5. Service-level group scope ignores user_approved=True and non-boolean strings
+        res_grp_svc = await svc.cobuild_indoor_room(
+            {
+                "actor": "bot",
+                "scope": "group",
+                "user_approved": True,
+                "operations": [{"op": "set_room_style", "house_style": "french"}],
+            }
+        )
+        assert res_grp_svc["applied"] is False and res_grp_svc.get("pending_proposal") is not None
+    finally:
+        svc.close()
+
+
+@pytest.mark.asyncio
+async def test_chinese_capable_online_image_falls_back_cleanly_on_polisher_refusal_while_nai_blocks(tmp_path: Path) -> None:
+    svc = MapCompanionService(
+        plugin_root=PLUGIN_ROOT,
+        data_dir=tmp_path / "map_data",
+        offline_weather_only=True,
+        config={"enable_online_routing": False},
+    )
+    try:
+        rid, _world, _presence, place = svc.resolve_active_context()
+
+        class _RefusingProvider:
+            def meta(self):
+                return SimpleNamespace(id="p_refuse", model="tiny-guard", provider_type="openai_chat_completion")
+
+            async def text_chat(self, prompt: str, **kwargs: Any):
+                return SimpleNamespace(
+                    completion_text='{"prompt_en":"","overrides_weather":false,"overrides_lighting":false,"overrides_framing":false,"refused":true}'
+                )
+
+        refuse_p = _RefusingProvider()
+        fake_ctx = SimpleNamespace(
+            get_all_providers=lambda: [refuse_p],
+            get_provider_by_id=lambda pid: refuse_p if pid == "p_refuse" else None,
+            get_using_provider=lambda umo=None: refuse_p,
+        )
+
+        host = _RouteAwareCepV2Host(rid, expose_routes=True, list_in_primitives=True)
+        bridge = SceneArtBridge(svc, host_api_fn=lambda: host.window, astrbot_context=fake_ctx)
+
+        # 1. Default route is online:ep-main (prompt_mode="natural") -> graceful direct CJK fallback!
+        res_online = await bridge.generate_scene_art(
+            role_id=rid,
+            place_id=place.place_id,
+            force=True,
+            custom_note="傍晚暖灯下穿着针织开衫看书的温柔氛围",
+            refine_prompt_with_llm=True,
+            llm_provider_id="p_refuse",
+        )
+        assert res_online["ok"] is True
+        assert res_online["direct_cjk_fallback"] is True
+        assert res_online["llm_refine_status"] == "refused_direct_fallback"
+        assert len(host.submissions) == 1
+        assert "傍晚暖灯下穿着针织开衫看书" in host.submissions[0]["prompt"]
+        assert host.submissions[0]["include_character"] is True
+
+        # 2. Explicit NAI route (prompt_mode="tags") -> still blocks raw CJK cleanly without calling NAI!
+        res_nai = await bridge.generate_scene_art(
+            role_id=rid,
+            place_id=place.place_id,
+            force=True,
+            custom_note="傍晚暖灯下穿着针织开衫看书的温柔氛围",
+            companion_image_route="nai",
+            refine_prompt_with_llm=True,
+            llm_provider_id="p_refuse",
+        )
+        assert res_nai["ok"] is False
+        assert res_nai["code"] == "llm_refine_refused"
+        assert len(host.submissions) == 1
+    finally:
+        svc.close()
