@@ -242,6 +242,13 @@ export const SETTINGS_SEARCH_REGISTRY = Object.freeze([
     keywords: ["生图后端", "绘图后端", "image_backend_preference"],
   },
   {
+    id: "setting:companion_image_route",
+    targetId: "settings-companion-image-route",
+    title: "陪伴生图路线偏好（NAI / 在线生图）",
+    subtitle: "联动陪伴主插件时独立选择生图路线，留空跟随陪伴全局队列",
+    keywords: ["陪伴生图路线", "生图路线", "NAI", "在线生图", "companion_image_route", "preferred_route"],
+  },
+  {
     id: "setting:custom_image_url",
     targetId: "settings-custom-image-url",
     title: "AI 精绘底图生图接口地址",

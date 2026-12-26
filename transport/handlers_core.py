@@ -876,7 +876,7 @@ async def memories_delete_post(ctx: RouterContext, req: NeutralRequest) -> HttpR
 @route_handler("providers")
 async def providers(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        return ok(ctx.scene_art_bridge.list_available_providers())
+        return ok(await asyncio.to_thread(ctx.scene_art_bridge.list_available_providers))
     except Exception as exc:
         return safe_handler_error("route:providers", exc, "查询可用模型列表失败，请稍后重试。", prefix="查询可用模型列表失败：")
 

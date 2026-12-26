@@ -105,7 +105,7 @@ class SceneArtBackendsMixin:
                     snap = {}
                 if isinstance(snap, Mapping):
                     containers: list[Mapping[str, Any]] = [snap]
-                    for nested_key in ("role_profile", "persona", "profile"):
+                    for nested_key in ("role_profile", "persona", "profile", "role_state"):
                         sub = snap.get(nested_key)
                         if isinstance(sub, Mapping):
                             containers.append(sub)
@@ -790,6 +790,7 @@ class SceneArtBackendsMixin:
         reference_images: Sequence[bytes],
         aspect_ratio: str,
         negative_prompt: str,
+        preferred_route: str = "",
     ) -> tuple[tuple[bytes, str, bool] | None, bool]:
         """Execute image generation/editing via CEP v2 ``submit_extension_image`` + status poll + artifact read.
 
@@ -798,6 +799,9 @@ class SceneArtBackendsMixin:
         eff_ratio, _target_w, _target_h = resolve_aspect_ratio_dimensions(aspect_ratio)
         clean_prompt = str(prompt or "").strip()[:16384]
         clean_neg = str(negative_prompt or "").strip()[:8192]
+        clean_preferred_route = str(preferred_route or "").strip()[:120]
+        if clean_preferred_route.lower() in ("auto", "default", "global", "follow_global"):
+            clean_preferred_route = ""
         if not clean_prompt:
             self._record_backend_error(reason="invalid_image_request", submitted=False, may_be_billed=False, retryable=False)
             return None, True
@@ -807,9 +811,11 @@ class SceneArtBackendsMixin:
             cep_refs: list[dict[str, Any]],
             *,
             include_ratio: bool,
+            route_override: str | None = None,
         ) -> tuple[tuple[bytes, str, bool] | None, dict[str, Any] | None]:
             req_id = f"map-{op_name}-{sanitize_role_slug(cache_key)[:36]}-{uuid4().hex[:10]}"[:120]
             attempt = 1
+            eff_route = clean_preferred_route if route_override is None else route_override
             payload: dict[str, Any] = {
                 "source_plugin": PLUGIN_ID,
                 "request_id": req_id,
@@ -822,6 +828,8 @@ class SceneArtBackendsMixin:
             }
             if include_ratio and eff_ratio:
                 payload["aspect_ratio"] = eff_ratio
+            if eff_route:
+                payload["preferred_route"] = eff_route
 
             submit_fn = getattr(api, "submit_extension_image", None)
             status_fn = getattr(api, "get_extension_image_status", None)
@@ -833,6 +841,25 @@ class SceneArtBackendsMixin:
                 res = await asyncio.wait_for(res, timeout=float(self._CEP_V2_IMAGE_POLL_TIMEOUT_S))
             if not isinstance(res, Mapping):
                 return None, {"ok": False, "status": "unknown", "reason": "invalid_image_response", "submitted": True, "may_be_billed": True, "retryable": False}
+            # Painless backward compatibility: older private_companion rejects unknown `preferred_route`
+            # with unsent `unsupported_image_parameter`. Retry once cleanly without `preferred_route`.
+            if (
+                eff_route
+                and res.get("ok") is False
+                and res.get("submitted") is False
+                and res.get("may_be_billed") is False
+                and str(res.get("reason") or res.get("error") or "").strip().lower() == "unsupported_image_parameter"
+            ):
+                diagnostics.logger.debug(
+                    "CEP v2 host rejected preferred_route=%s with unsupported_image_parameter; retrying without preferred_route",
+                    eff_route,
+                )
+                return await _submit_and_collect(
+                    op_name,
+                    cep_refs,
+                    include_ratio=include_ratio,
+                    route_override="",
+                )
 
             deadline = time.monotonic() + max(0.5, float(self._CEP_V2_IMAGE_POLL_TIMEOUT_S))
             delay = max(0.0, float(self._CEP_V2_IMAGE_POLL_INITIAL_S))
@@ -1020,6 +1047,7 @@ class SceneArtBackendsMixin:
         reference_mode: str = "img2img",
         aspect_ratio: str = "16:9",
         provider_preference: str = "",
+        preferred_route: str = "",
         negative_prompt: str = "",
         prompt_format: str = "",
         preserve_source_style: bool = True,
@@ -1044,6 +1072,7 @@ class SceneArtBackendsMixin:
             reference_mode=reference_mode,
             aspect_ratio=aspect_ratio,
             provider_preference=provider_preference,
+            preferred_route=preferred_route,
             negative_prompt=negative_prompt,
             prompt_format=prompt_format,
             preserve_source_style=preserve_source_style,
@@ -1070,6 +1099,7 @@ class SceneArtBackendsMixin:
         reference_mode: str = "img2img",
         aspect_ratio: str = "16:9",
         provider_preference: str = "",
+        preferred_route: str = "",
         negative_prompt: str = "",
         prompt_format: str = "",
         preserve_source_style: bool = True,
@@ -1077,6 +1107,9 @@ class SceneArtBackendsMixin:
         eff_base = base_image if base_image is not None else reference_image_bytes
         cfg_pref = str(self.service.config.get("image_backend_preference") or "auto").strip().lower()
         pref = (provider_preference or ("" if cfg_pref == "auto" else cfg_pref)).strip().lower()
+        eff_preferred_route = str(
+            preferred_route or self.service.config.get("companion_image_route") or ""
+        ).strip()
         clean_neg = _normalize_negative_prompt(negative_prompt)
         api = self._host_api_fn()
         cep_v2_grant = await asyncio.to_thread(self._cep_v2_image_grant, api, role_id=role_id)
@@ -1107,6 +1140,7 @@ class SceneArtBackendsMixin:
                         reference_images=reference_images,
                         aspect_ratio=aspect_ratio,
                         negative_prompt=clean_neg,
+                        preferred_route=eff_preferred_route,
                     )
                     if got_cep is not None:
                         return got_cep

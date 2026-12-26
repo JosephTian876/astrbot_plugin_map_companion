@@ -519,7 +519,7 @@ def test_conf_schema_quickstart_and_seamless_section_migration():
     assert len(schema["basic"]["items"]) == 6
     assert len(schema["permissions"]["items"]) == 5
     total_keys = sum(len(sec["items"]) for sec in schema.values())
-    assert total_keys == 67
+    assert total_keys == 68
 
     # Upgrading from v1.1 (basic.owner_user_ids customized) to v1.2 (permissions.owner_user_ids default [])
     migrated = flatten_plugin_config(

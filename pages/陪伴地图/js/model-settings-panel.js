@@ -149,6 +149,110 @@ export function buildProviderOptionList(providers = [], defaultLabel = "跟随 A
 }
 
 /**
+ * 纯函数：构建「陪伴生图路线偏好」`<select>` 选项列表（留空=跟随陪伴主插件全局生图队列）。
+ */
+export function buildCompanionImageRouteOptions(
+  routes = [],
+  defaultRoute = "",
+  currentVal = "",
+  defaultPrefix = "跟随陪伴主插件全局生图队列",
+) {
+  const safeRoutes = Array.isArray(routes) ? routes : [];
+  const defId = String(defaultRoute || "").trim();
+  const defMatch = safeRoutes.find((r) => String(r?.route_id || "").trim() === defId);
+  const defLabel = defMatch?.label
+    ? `${defaultPrefix}（当前默认：${defMatch.label}）`
+    : `${defaultPrefix}（默认）`;
+  const list = [{ value: "", label: defLabel }];
+  const seen = new Set([""]);
+  for (const r of safeRoutes) {
+    const rid = String(r?.route_id || "").trim();
+    if (!rid || seen.has(rid)) continue;
+    seen.add(rid);
+    const lbl = String(r?.label || rid).trim();
+    const tag = r?.prompt_mode === "tags" ? "标签模式" : r?.supports_edit ? "在线编图 · 附参考图" : "自然语言";
+    list.push({ value: rid, label: `${lbl}（${tag}）` });
+  }
+  const cur = String(currentVal || "").trim();
+  if (cur && !seen.has(cur)) {
+    list.push({ value: cur, label: `${cur}（已保存路线，当前未上报）` });
+  }
+  return list;
+}
+
+/**
+ * 纯函数：推导当前生效的「陪伴生图路线」状态胶囊与显隐策略（独立模式平滑隐藏/解释）。
+ */
+export function describeActiveCompanionRoute(routeVal = "", catalog = {}, backendPref = "auto") {
+  const cat = catalog && typeof catalog === "object" ? catalog : {};
+  const pref = String(backendPref || "auto").trim().toLowerCase() || "auto";
+  const backends = Array.isArray(cat.image_backends) ? cat.image_backends : [];
+  const hasCompanion = backends.some((b) => String(b?.id || "") === "private_companion");
+  const routes = Array.isArray(cat.companion_image_routes) ? cat.companion_image_routes : [];
+  const routesSupported = Boolean(cat.companion_image_routes_supported || routes.length > 0);
+  const defaultRoute = String(cat.companion_image_default_route || "").trim();
+  const selected = String(routeVal || "").trim();
+
+  if (pref === "openai_compatible") {
+    return {
+      visible: false,
+      selectEnabled: false,
+      pillText: "",
+      pillTone: "muted",
+      hintText: "",
+    };
+  }
+  if (!hasCompanion && !routesSupported) {
+    return {
+      visible: true,
+      selectEnabled: false,
+      pillText: "独立模式 · 仅联动生效",
+      pillTone: "muted",
+      hintText: "当前为独立运行模式（未连接陪伴主插件），安装并授权联动后可在此单独切换 NAI / 在线生图路线。",
+    };
+  }
+  const effectiveId = selected || defaultRoute;
+  const matched = routes.find((r) => String(r?.route_id || "").trim() === effectiveId);
+  if (matched) {
+    const modeNote = matched.prompt_mode === "tags"
+      ? "Danbooru 标签模式"
+      : matched.supports_edit
+      ? "自动附带形象与今日穿搭参考图"
+      : "自然语言模式";
+    const prefix = selected ? "当前走：" : "跟随全局 · ";
+    return {
+      visible: true,
+      selectEnabled: true,
+      pillText: `${prefix}${matched.label || matched.route_id} · ${modeNote}`,
+      pillTone: "ok",
+      hintText: selected
+        ? "已为陪伴地图单独锁定生图路线，不影响陪伴主插件日常聊天全局顺位。"
+        : "留空默认跟随陪伴主插件全局生图队列；下拉可单独切换 NAI 或指定在线生图端点。",
+    };
+  }
+  if (selected) {
+    return {
+      visible: true,
+      selectEnabled: true,
+      pillText: `已指定路线：${selected}`,
+      pillTone: "accent",
+      hintText: routesSupported
+        ? "当前陪伴主插件未列出该路线，生图时会自动兼容回退至陪伴默认队列。"
+        : "当前陪伴主插件版本暂不支持路线目录上报，保存后会在兼容版本生效、旧版本自动平滑回退。",
+    };
+  }
+  return {
+    visible: true,
+    selectEnabled: routesSupported,
+    pillText: routesSupported ? "跟随陪伴主插件全局生图队列" : "已连接陪伴生图 · 跟随主插件默认队列",
+    pillTone: "ok",
+    hintText: routesSupported
+      ? "留空默认跟随陪伴主插件全局生图队列；下拉可单独切换 NAI 或指定在线生图端点。"
+      : "当前陪伴主插件版本未暴露独立路线清单，将自动使用主插件默认生图队列。",
+  };
+}
+
+/**
  * 纯函数：根据左侧「场景生图后端偏好」实时推导右侧模型控件形态与提示文案。
  */
 export function resolveImageModelControlState(backendPref = "auto", catalog = {}, config = {}) {
@@ -325,6 +429,11 @@ export class ModelSettingsPanel {
       this.syncFromState(store.state, { preserveDirty: true });
     });
 
+    const compRouteEl = document.getElementById("settings-companion-image-route");
+    compRouteEl?.addEventListener("change", () => {
+      this.syncCompanionImageRouteControl(null, store.state);
+    });
+
     const inlineCustomEl = document.getElementById("settings-image-model-custom-inline");
     const mainCustomEl = document.getElementById("settings-custom-image-model");
     inlineCustomEl?.addEventListener("input", () => {
@@ -407,7 +516,37 @@ export class ModelSettingsPanel {
       statusEl.hidden = !ctrl.statusText;
     }
 
+    this.syncCompanionImageRouteControl(pref, state);
     return ctrl;
+  }
+
+  syncCompanionImageRouteControl(prefOverride = null, state = store.state) {
+    if (typeof document === "undefined") return null;
+    const cfg = state?.config || {};
+    const cat = this.catalog || state?.providerCatalog || {};
+    const prefEl = document.getElementById("settings-image-backend-pref");
+    const pref = String(prefOverride ?? prefEl?.value ?? cfg.image_backend_preference ?? "auto").trim() || "auto";
+    const wrapEl = document.getElementById("settings-companion-route-wrap");
+    const selEl = document.getElementById("settings-companion-image-route");
+    const pillEl = document.getElementById("settings-companion-route-pill");
+    const hintEl = document.getElementById("settings-companion-route-hint");
+    const routeVal = selEl ? selEl.value : String(cfg.companion_image_route || "").trim();
+    const desc = describeActiveCompanionRoute(routeVal, cat, pref);
+    if (wrapEl) wrapEl.hidden = !desc.visible;
+    if (selEl) {
+      const readOnlyLocked = selEl.dataset.scopeDisabled === "1";
+      selEl.hidden = !desc.selectEnabled && !routeVal;
+      selEl.disabled = readOnlyLocked || !desc.selectEnabled;
+    }
+    if (pillEl) {
+      pillEl.textContent = desc.pillText || "";
+      pillEl.hidden = !desc.pillText;
+      pillEl.className = `mc-route-status-pill is-${desc.pillTone || "muted"}`;
+    }
+    if (hintEl && desc.hintText) {
+      hintEl.textContent = desc.hintText;
+    }
+    return desc;
   }
 
   syncFromState(state = store.state, { preserveDirty = false } = {}) {
@@ -450,6 +589,16 @@ export class ModelSettingsPanel {
     if (imgPrefEl && !preserveDirty) {
       imgPrefEl.value = cfg.image_backend_preference || "auto";
     }
+    const compRouteVal = curVal("settings-companion-image-route", cfg.companion_image_route || "");
+    this._fillSelect(
+      "settings-companion-image-route",
+      buildCompanionImageRouteOptions(
+        cat.companion_image_routes || [],
+        cat.companion_image_default_route || "",
+        compRouteVal,
+      ),
+      compRouteVal
+    );
     const vrEl = document.getElementById("settings-enable-art-vision-review");
     if (vrEl && !preserveDirty) {
       vrEl.checked = cfg.enable_art_vision_review !== false;
@@ -511,6 +660,7 @@ export class ModelSettingsPanel {
       llm_provider_world_gen: val("settings-llm-world-gen", ""),
       vision_provider_map_analyze: val("settings-vision-map-analyze", ""),
       image_backend_preference: pref,
+      companion_image_route: val("settings-companion-image-route", ""),
       custom_image_model: customModel,
       ...(vrEl ? { enable_art_vision_review: Boolean(vrEl.checked) } : {}),
       ...(routeEl ? { enable_online_routing: Boolean(routeEl.checked) } : {}),

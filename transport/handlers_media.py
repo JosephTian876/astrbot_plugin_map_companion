@@ -554,6 +554,9 @@ async def h_scene_generate_art(ctx: RouterContext, req: NeutralRequest) -> HttpR
         custom_note = str(payload.get("custom_note") or "")
         negative_prompt = str(payload.get("negative_prompt") or payload.get("uc") or "")
         llm_provider_id = str(payload.get("llm_provider_id") or "")
+        companion_image_route = str(
+            payload.get("companion_image_route") or payload.get("preferred_route") or ""
+        ).strip()[:120]
         prompt_override = str(payload.get("prompt_override") or "")
         base_cache_key = str(payload.get("base_cache_key") or "")
         refine_raw = payload.get("refine_prompt_with_llm")
@@ -610,6 +613,7 @@ async def h_scene_generate_art(ctx: RouterContext, req: NeutralRequest) -> HttpR
                 save_to_companion_album=save_to_companion_album,
                 prompt_override=prompt_override,
                 base_cache_key=base_cache_key,
+                companion_image_route=companion_image_route,
             ),
         )
         return ok(res)

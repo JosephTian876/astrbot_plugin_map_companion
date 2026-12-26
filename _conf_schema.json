@@ -519,6 +519,14 @@
         "search_aliases": ["生图后端", "画图通道", "绘景来源", "AI画图偏好"],
         "hint": "自动选择使用可用的陪伴或独立图像服务。指定后仅用所选服务。"
       },
+      "companion_image_route": {
+        "description": "陪伴生图路线偏好（联动陪伴插件时生效）",
+        "type": "string",
+        "default": "",
+        "config_view": "陪伴地图",
+        "search_aliases": ["陪伴生图路线", "生图路线偏好", "NAI路线", "在线生图路线", "伴侣画图路线", "preferred_route"],
+        "hint": "留空（默认）= 跟随陪伴主插件全局生图队列；也可指定 nai / comfyui / sd_webui / online:<端点ID>。推荐直接在陪伴地图网页端右上角「设置 → 模型配置」或此刻场景「定制重绘」中下拉选择，无需手填 ID。"
+      },
       "custom_image_api_url": {
         "description": "独立 AI 精绘底图接口地址（可选，兼容常见生图服务）",
         "type": "string",

@@ -11,7 +11,8 @@ export const SSE_EVENT_TYPES = Object.freeze([
   "town_cobuild_delta", "town_layout_updated", "town_proposal_created", "world_updated",
   "photo_pinned", "photo_pin_updated", "photo_pin_deleted", "sleep_state_changed", "memory_added",
   "memory_deleted", "itinerary_updated", "user_device_update", "spatial_activity",
-  "story_arc_updated", "room_sync_updated", "ui_prefs_updated", "sync_required",
+  "story_arc_updated", "room_sync_updated", "ui_prefs_updated", "step_fog_unlocked",
+  "legacy_claimed", "sync_required",
   "resync_required",
   "cocreate_proposal_created",
   "cocreate_proposal_decided",
@@ -690,6 +691,26 @@ export function routeSseEventToApp(app, store, msg) {
     if (payload && typeof payload === "object") {
       store.applyLivePatch({ story_arc: payload }, "story_arc_updated");
     }
+    return;
+  }
+
+  if (type === "step_fog_unlocked") {
+    if (store.state.scope === "group") return;
+    const newly = Array.isArray(payload.newly_unlocked) ? payload.newly_unlocked : [];
+    const names = newly.map((x) => x?.place_name || x?.name).filter(Boolean).slice(0, 2).join("、");
+    if (newly.length > 0) {
+      app?.ui?.toast?.(names ? `✨ 步数点亮新地标：${names}` : `✨ 步数里程碑点亮了 ${newly.length} 处迷雾地标`, "ok");
+    }
+    void app?.refreshState?.({ silent: true });
+    return;
+  }
+
+  if (type === "legacy_claimed") {
+    if (store.state.scope === "group") return;
+    const n = Number(payload.claimed_total ?? payload.claimed ?? 0) || 0;
+    if (n > 0) app?.ui?.toast?.(`✨ 已找回 ${n} 条历史足迹与旅途画作`, "ok");
+    store.set({ unclaimed_legacy_footprints: { total: 0, can_claim: false } }, "legacy_claimed");
+    void app?.refreshState?.({ silent: true });
     return;
   }
 

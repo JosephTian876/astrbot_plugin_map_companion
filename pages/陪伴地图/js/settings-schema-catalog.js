@@ -40,6 +40,7 @@ export const LOCAL_REGISTRY_SCHEMA_KEYS = Object.freeze({
   "setting:offline_packs_dir": "geo_network.offline_packs_dir",
   "setting:offline_auto_fallback": "geo_network.offline_auto_fallback",
   "setting:image_backend_pref": "ai_art_models.image_backend_preference",
+  "setting:companion_image_route": "ai_art_models.companion_image_route",
   "setting:custom_image_url": "ai_art_models.custom_image_api_url",
   "setting:custom_image_key": "ai_art_models.custom_image_api_key",
   "setting:custom_image_model": "ai_art_models.custom_image_model",

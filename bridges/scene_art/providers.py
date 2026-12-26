@@ -668,6 +668,100 @@ class SceneArtProvidersMixin:
                 pass
         return "", "astrbot_default"
 
+    def list_companion_image_routes(self, *, role_id: str = "") -> dict[str, Any]:
+        """Gracefully query private_companion's redacted CEP v2 image route catalog.
+
+        Degrades cleanly on older private_companion versions or standalone installs.
+        """
+        api = self._host_api_fn()
+        if api is None:
+            return {
+                "supported": False,
+                "connected": False,
+                "default_route": "",
+                "routes": [],
+                "reason": "standalone",
+            }
+        has_grant = self._cep_v2_image_grant(api, role_id=role_id) is not None
+        list_fn = getattr(api, "list_extension_image_routes", None)
+        if not callable(list_fn):
+            return {
+                "supported": False,
+                "connected": bool(has_grant or not isinstance(api, ExtensionWindow)),
+                "default_route": "",
+                "routes": [],
+                "reason": "legacy_host",
+            }
+        try:
+            if isinstance(api, ExtensionWindow):
+                raw = list_fn(role_id=str(role_id or "").strip())
+            else:
+                try:
+                    sig = inspect.signature(list_fn)
+                    params = sig.parameters
+                    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                    kwargs: dict[str, Any] = {}
+                    if role_id and (has_varkw or "role_id" in params):
+                        kwargs["role_id"] = str(role_id).strip()
+                    raw = list_fn(**kwargs)
+                except (TypeError, ValueError):
+                    raw = list_fn()
+            if inspect.isawaitable(raw):
+                close = getattr(raw, "close", None)
+                if callable(close):
+                    close()
+                raw = None
+        except Exception as exc:
+            diagnostics.logger.debug("CEP v2 list_extension_image_routes skipped: %s", type(exc).__name__)
+            return {
+                "supported": False,
+                "connected": bool(has_grant),
+                "default_route": "",
+                "routes": [],
+                "reason": "host_error",
+            }
+        if not isinstance(raw, Mapping) or raw.get("ok") is False:
+            return {
+                "supported": False,
+                "connected": bool(has_grant),
+                "default_route": "",
+                "routes": [],
+                "reason": str((raw or {}).get("reason") or (raw or {}).get("error") or "unavailable") if isinstance(raw, Mapping) else "unavailable",
+            }
+        clean_routes: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in raw.get("routes") or ():
+            if not isinstance(item, Mapping):
+                continue
+            rid = str(item.get("route_id") or "").strip()
+            if not rid or rid in seen_ids or len(rid) > 120:
+                continue
+            seen_ids.add(rid)
+            kind = str(item.get("kind") or ("online" if rid.startswith("online:") else rid)).strip().lower()[:32]
+            label = str(item.get("label") or rid).strip()[:160]
+            ops = [str(op).strip().lower() for op in (item.get("operations") or ()) if str(op).strip()]
+            prompt_mode = str(item.get("prompt_mode") or ("tags" if kind in ("nai", "comfyui", "sd_webui") else "natural")).strip().lower()
+            clean_routes.append(
+                {
+                    "route_id": rid,
+                    "kind": kind,
+                    "label": label,
+                    "operations": ops,
+                    "supports_edit": bool(item.get("supports_edit", "edit" in ops)),
+                    "prompt_mode": "tags" if prompt_mode == "tags" else "natural",
+                }
+            )
+        default_route = str(raw.get("default_route") or "").strip()
+        if not default_route and clean_routes:
+            default_route = clean_routes[0]["route_id"]
+        return {
+            "supported": True,
+            "connected": True,
+            "default_route": default_route,
+            "routes": clean_routes,
+            "reason": "",
+        }
+
     def _get_companion_image_backend_info(self) -> tuple[str, str]:
         """Secret-free inspection of private_companion's active image backend & model."""
         api = self._host_api_fn()
@@ -761,7 +855,18 @@ class SceneArtProvidersMixin:
                     pass
 
         if not backend and cep_v2_grant is not None:
-            backend = "cep_v2"
+            route_cat = self.list_companion_image_routes()
+            if route_cat.get("supported") and route_cat.get("routes"):
+                saved_route = str(self.service.config.get("companion_image_route") or "").strip()
+                target_rid = saved_route or str(route_cat.get("default_route") or "").strip()
+                matched = next(
+                    (r for r in route_cat["routes"] if r.get("route_id") == target_rid),
+                    route_cat["routes"][0],
+                )
+                backend = str(matched.get("kind") or matched.get("route_id") or "cep_v2").strip().lower()
+                model = str(matched.get("label") or "").strip()
+            else:
+                backend = "cep_v2"
 
         return backend, model
 
@@ -802,6 +907,11 @@ class SceneArtProvidersMixin:
         companion_route = self.get_companion_task_model_route("image.prompt_authoring")
         eff_pid, eff_source = self.resolve_scene_prompt_provider()
         comp_img_backend, comp_img_model = self._get_companion_image_backend_info()
+        comp_route_catalog = self.list_companion_image_routes()
+        comp_routes = list(comp_route_catalog.get("routes") or [])
+        comp_default_route = str(comp_route_catalog.get("default_route") or "").strip()
+        saved_comp_route = str(self.service.config.get("companion_image_route") or "").strip()
+        eff_comp_route = saved_comp_route or comp_default_route
         custom_img_model = str(self.service.config.get("custom_image_model") or "").strip()
         pref = str(self.service.config.get("image_backend_preference") or "auto").strip().lower()
 
@@ -828,6 +938,11 @@ class SceneArtProvidersMixin:
             "image_backend_available": bool(caps.get("available")),
             "companion_image_backend": comp_img_backend,
             "companion_image_model": comp_img_model,
+            "companion_image_routes_supported": bool(comp_route_catalog.get("supported")),
+            "companion_image_routes": comp_routes,
+            "companion_image_default_route": comp_default_route,
+            "companion_image_route": saved_comp_route,
+            "effective_companion_image_route": eff_comp_route,
             "custom_image_model": custom_img_model,
             "active_resolved_backend": resolved_backend,
             "active_resolved_model": resolved_model,
@@ -841,6 +956,7 @@ class SceneArtProvidersMixin:
                 "llm_provider_world_gen": str(self.service.config.get("llm_provider_world_gen") or "").strip(),
                 "vision_provider_map_analyze": str(self.service.config.get("vision_provider_map_analyze") or "").strip(),
                 "image_backend_preference": pref,
+                "companion_image_route": saved_comp_route,
                 "custom_image_model": custom_img_model,
             },
         }

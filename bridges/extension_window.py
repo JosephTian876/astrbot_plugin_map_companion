@@ -36,6 +36,7 @@ _PERMISSIONS = {
     "extension_scene_whisper": "scene_chat.reply",
     "submit_extension_image": "image.generate",
     "get_extension_image_status": "image.generate",
+    "list_extension_image_routes": "image.generate",
 }
 _REQUESTED = frozenset(_PERMISSIONS.values()) | {"scene_chat.deliver", "memory.sync"}
 _REGISTRATION = frozenset(
@@ -420,8 +421,15 @@ class ExtensionWindow:
         if key in _REGISTRATION:
             return getattr(self._api, key)
         name = _ALIAS.get(key, key)
-        if name not in _PERMISSIONS or name not in self._methods:
+        if name not in _PERMISSIONS:
             raise AttributeError(key)
+        if name not in self._methods:
+            if not (
+                name == "list_extension_image_routes"
+                and "submit_extension_image" in self._methods
+                and callable(getattr(self._api, name, None))
+            ):
+                raise AttributeError(key)
         method = getattr(self._api, name)
         if inspect.iscoroutinefunction(method):
 

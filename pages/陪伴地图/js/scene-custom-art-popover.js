@@ -12,7 +12,11 @@
  */
 
 import { apiClient } from "./api-client.js";
-import { buildProviderOptionList } from "./model-settings-panel.js";
+import {
+  buildCompanionImageRouteOptions,
+  buildProviderOptionList,
+  describeActiveCompanionRoute,
+} from "./model-settings-panel.js";
 import { detectStageAspectRatio } from "./scene-art-gallery.js";
 import { safeStorageGet, safeStorageSet, store } from "./state-store.js";
 import { createImeGuard, isImeEventGuarded } from "./ime-guard.js";
@@ -98,6 +102,7 @@ export function buildSceneArtRequestPayload(opts = {}, state = {}, stageEl = nul
     promptMode = "blend_scene",
     negativePrompt = "",
     llmProviderId = "",
+    companionImageRoute = "",
     aspectRatio = "",
     saveToCompanionAlbum = true,
     refinePromptWithLlm = null,
@@ -133,6 +138,9 @@ export function buildSceneArtRequestPayload(opts = {}, state = {}, stageEl = nul
   if (String(customNote || "").trim()) payload.custom_note = String(customNote).trim().slice(0, maxNoteLen);
   if (String(negativePrompt || "").trim()) payload.negative_prompt = String(negativePrompt).trim().slice(0, 1200);
   if (String(llmProviderId || "").trim()) payload.llm_provider_id = String(llmProviderId).trim().slice(0, 120);
+  if (String(companionImageRoute || "").trim()) {
+    payload.companion_image_route = String(companionImageRoute).trim().slice(0, 120);
+  }
   if (typeof refinePromptWithLlm === "boolean") {
     payload.refine_prompt_with_llm = refinePromptWithLlm;
   }
@@ -260,6 +268,8 @@ export class SceneCustomArtPopover {
     this.saveToCompanionAlbum = true;
     this.refineWithLlm = true;
     this.selectedLlmProvider = "";
+    this.selectedCompanionRoute = "";
+    this._routeTouchedByUser = false;
     this._llmTouchedByUser = false;
     this._promptManuallyEdited = false;
     this._previewLoading = false;
@@ -444,6 +454,28 @@ export class SceneCustomArtPopover {
     this._el("btn-scene-llm-route-link")?.addEventListener("click", () => {
       this.close();
       this.app?.globalSearch?.jumpToSettingField?.("settings-model-config-section");
+    });
+
+    // Companion independent image route selector
+    this._el("scene-custom-companion-route")?.addEventListener("change", (e) => {
+      this._routeTouchedByUser = true;
+      this.selectedCompanionRoute = String(e.target.value || "").trim();
+      this._syncProvidersUi(store.state);
+    });
+    this._el("btn-scene-route-set-default")?.addEventListener("click", async () => {
+      const rid = String(this._el("scene-custom-companion-route")?.value || "").trim();
+      this._routeTouchedByUser = false;
+      this.selectedCompanionRoute = rid;
+      const ok = await this.app?.updateSettingsPartial?.(
+        { companion_image_route: rid },
+        { silent: true }
+      );
+      if (ok) {
+        this.app?.ui?.toast?.(
+          rid ? `已将「${rid}」设为陪伴地图默认生图路线` : "已恢复默认（跟随陪伴主插件全局生图队列）"
+        );
+        this.app?.modelSettings?.refreshProviders?.();
+      }
     });
 
     const negEl = this._el("scene-custom-negative-prompt");
@@ -677,6 +709,43 @@ export class SceneCustomArtPopover {
       llmSel.value = this.selectedLlmProvider || "";
     }
 
+    const routeWrap = this._el("scene-custom-companion-route-wrap");
+    const routeSel = this._el("scene-custom-companion-route");
+    const routePill = this._el("scene-custom-route-pill");
+    const routeSaveBtn = this._el("btn-scene-route-set-default");
+    if (routeWrap) {
+      const savedRoute = String(cfg.companion_image_route || "").trim();
+      if (!this._routeTouchedByUser) this.selectedCompanionRoute = savedRoute;
+      const routes = Array.isArray(cat.companion_image_routes) ? cat.companion_image_routes : [];
+      const hasCompanion = (Array.isArray(cat.image_backends) ? cat.image_backends : [])
+        .some((b) => String(b?.id || "") === "private_companion");
+      const pref = String(cfg.image_backend_preference || "auto").trim().toLowerCase();
+      const showPopoverRoute = pref !== "openai_compatible" && (hasCompanion || routes.length > 0);
+      routeWrap.hidden = !showPopoverRoute;
+      if (showPopoverRoute) {
+        const desc = describeActiveCompanionRoute(this.selectedCompanionRoute, cat, pref);
+        if (routePill) {
+          routePill.textContent = desc.pillText || "";
+          routePill.hidden = !desc.pillText;
+          routePill.className = `mc-route-status-pill is-${desc.pillTone || "muted"}`;
+        }
+        if (routeSel) {
+          const opts = buildCompanionImageRouteOptions(
+            routes,
+            cat.companion_image_default_route || "",
+            this.selectedCompanionRoute,
+            "跟随陪伴全局队列",
+          );
+          routeSel.innerHTML = opts.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join("");
+          routeSel.value = this.selectedCompanionRoute || "";
+          routeSel.hidden = !desc.selectEnabled && !this.selectedCompanionRoute;
+          routeSel.disabled = !desc.selectEnabled;
+        }
+        if (routeSaveBtn) {
+          routeSaveBtn.hidden = !desc.selectEnabled;
+        }
+      }
+    }
   }
 
   _setAspectRatio(ratio, { persist = false } = {}) {
@@ -1039,6 +1108,7 @@ export class SceneCustomArtPopover {
       mode: effMode,
       promptMode: this.promptMode,
       llmProviderId: this.selectedLlmProvider || "",
+      companionImageRoute: this.selectedCompanionRoute || "",
       refinePromptWithLlm: this.refineWithLlm,
       saveToCompanionAlbum: store.state.scope !== "group" && this.saveToCompanionAlbum,
       promptOverride,

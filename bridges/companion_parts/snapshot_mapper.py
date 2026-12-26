@@ -144,6 +144,7 @@ class SnapshotMapperMixin:
             "role_id": "",
             "role_name": "",
             "persona_text": "",
+            "appearance_hint": "",
             "city": "",
             "world_hint": "",
             "timezone_mode": "",
@@ -204,6 +205,15 @@ class SnapshotMapperMixin:
         if isinstance(res, Mapping):
             profile["role_name"] = str(res.get("name") or res.get("role_name") or res.get("display_name") or "").strip()
             profile["persona_text"] = str(res.get("persona") or res.get("persona_text") or res.get("bio") or res.get("description") or "").strip()
+            app_hint = str(
+                res.get("appearance_hint")
+                or res.get("image_identity_hint")
+                or res.get("appearance_points")
+                or res.get("appearance")
+                or ""
+            ).strip()
+            if app_hint:
+                profile["appearance_hint"] = app_hint[:360]
             profile["city"] = str(res.get("city") or res.get("location") or "").strip()
             profile["world_hint"] = str(res.get("world") or res.get("setting") or "").strip()
             profile["timezone_mode"] = _norm_tz_mode(res.get("timezone_mode") or res.get("role_timezone_mode"))
@@ -226,7 +236,7 @@ class SnapshotMapperMixin:
                 profile["timezone_mode"] = _norm_tz_mode(tz_res.get("timezone_mode") or tz_res.get("role_timezone_mode"))
                 if not profile["effective_role_timezone"]:
                     profile["effective_role_timezone"] = str(tz_res.get("effective_role_timezone") or tz_res.get("role_timezone") or "").strip()
-        if not profile["role_name"] or not profile["timezone_mode"] or not profile["role_id"] or not profile["persona_text"]:
+        if not profile["role_name"] or not profile["timezone_mode"] or not profile["role_id"] or not profile["persona_text"] or not profile["appearance_hint"]:
             snap_res = _probe_call(caps.get("get_companion_snapshot"), **ids)
             if isinstance(snap_res, Mapping):
                 host_rid = str(snap_res.get("role_id") or "").strip()
@@ -238,6 +248,23 @@ class SnapshotMapperMixin:
                         pass
                 if not profile["role_name"]:
                     profile["role_name"] = str(snap_res.get("role_name") or "").strip()
+                if not profile["appearance_hint"]:
+                    rs_sub = snap_res.get("role_state") if isinstance(snap_res.get("role_state"), Mapping) else {}
+                    rp_sub = snap_res.get("role_profile") if isinstance(snap_res.get("role_profile"), Mapping) else {}
+                    snap_app = ""
+                    for box in (snap_res, rp_sub, rs_sub):
+                        for key in ("appearance_hint", "image_identity_hint", "appearance_points"):
+                            cand = str(box.get(key) or "").strip()
+                            if cand:
+                                snap_app = cand
+                                break
+                        if snap_app:
+                            break
+                        if isinstance(box.get("appearance"), str) and box["appearance"].strip():
+                            snap_app = box["appearance"].strip()
+                            break
+                    if snap_app:
+                        profile["appearance_hint"] = snap_app[:360]
                 if not profile["persona_text"]:
                     snap_persona = str(
                         snap_res.get("persona_text")
@@ -352,37 +379,53 @@ class SnapshotMapperMixin:
             if not isinstance(payload, Mapping):
                 return None
             nested = payload.get("mood")
+            role_state = payload.get("role_state") if isinstance(payload.get("role_state"), Mapping) else {}
             src: Mapping[str, Any] = nested if isinstance(nested, Mapping) else payload
             label = str(
                 src.get("mood_label")
                 or src.get("label")
                 or payload.get("mood_label")
+                or role_state.get("mood_label")
                 or ""
             ).strip()
             summary = str(
                 src.get("mood_summary")
                 or src.get("summary")
                 or payload.get("mood_summary")
+                or role_state.get("mood_summary")
+                or role_state.get("mood_text")
                 or ""
             ).strip()
             axes = _normalize_axes(
                 src.get("mood_axes")
                 or src.get("axes")
                 or payload.get("mood_axes")
+                or role_state.get("mood_axes")
             )
             mood_key = str(
                 (src.get("mood") if isinstance(src.get("mood"), str) else "")
                 or src.get("mood_key")
                 or src.get("dominant_axis")
+                or (role_state.get("mood") if isinstance(role_state.get("mood"), str) else "")
+                or role_state.get("dominant_axis")
                 or ""
             ).strip().lower()
             intensity = src.get("intensity")
             if intensity is None:
                 intensity = payload.get("intensity")
+            if intensity is None:
+                intensity = role_state.get("mood_intensity") if role_state.get("mood_intensity") is not None else role_state.get("intensity")
             baseline = src.get("baseline")
             if baseline is None:
                 baseline = payload.get("baseline")
-            updated_at = str(src.get("updated_at") or payload.get("updated_at") or "").strip() or None
+            if baseline is None:
+                baseline = role_state.get("mood_baseline")
+            updated_at = str(
+                src.get("updated_at")
+                or payload.get("updated_at")
+                or role_state.get("updated_at")
+                or ""
+            ).strip() or None
             if not (label or summary or axes or mood_key):
                 return None
             if not mood_key and axes:
@@ -531,6 +574,7 @@ class SnapshotMapperMixin:
             "body_clock": {},
             "timezone_policy": {},
             "mood_axes": {},
+            "appearance_hint": "",
             "ui_theme": "",
         }
         if api is None:
@@ -646,6 +690,20 @@ class SnapshotMapperMixin:
                 val_rn = str(raw.get("role_name") or "").strip()
                 if val_rn:
                     snap["role_name"] = val_rn[:80]
+            if not snap["appearance_hint"]:
+                rp_sub = raw.get("role_profile") if isinstance(raw.get("role_profile"), Mapping) else {}
+                rs_sub_app = raw.get("role_state") if isinstance(raw.get("role_state"), Mapping) else {}
+                for box in (raw, rp_sub, rs_sub_app):
+                    for key in ("appearance_hint", "image_identity_hint", "appearance_points"):
+                        cand_app = str(box.get(key) or "").strip()
+                        if cand_app:
+                            snap["appearance_hint"] = cand_app[:360]
+                            break
+                    if snap["appearance_hint"]:
+                        break
+                    if isinstance(box.get("appearance"), str) and box["appearance"].strip():
+                        snap["appearance_hint"] = box["appearance"].strip()[:360]
+                        break
             if not snap["ui_theme"]:
                 app_obj = raw.get("appearance") if isinstance(raw.get("appearance"), Mapping) else {}
                 raw_theme = str(
@@ -962,11 +1020,38 @@ class SnapshotMapperMixin:
             snap["host_role_id"] = eff_role_id
             snap["map_role_id"] = self.resolve_map_role_id(eff_role_id)
             self._resolved_role_id = eff_role_id
-        # Enrich mood summary from role_state.mood_summary if live mood missed it
+        # Enrich mood from role_state.mood_summary / top-level mood_axes when live mood missed it
         rs_mood_sum = str((snap.get("role_state") or {}).get("mood_summary") or "").strip()
-        if rs_mood_sum:
-            if isinstance(snap.get("mood"), dict) and not str(snap["mood"].get("mood_summary") or "").strip():
-                snap["mood"]["mood_summary"] = rs_mood_sum[:240]
+        if rs_mood_sum or snap.get("mood_axes"):
+            if isinstance(snap.get("mood"), dict):
+                if rs_mood_sum and not str(snap["mood"].get("mood_summary") or "").strip():
+                    snap["mood"]["mood_summary"] = rs_mood_sum[:240]
+                if snap.get("mood_axes") and not snap["mood"].get("mood_axes"):
+                    snap["mood"]["mood_axes"] = dict(snap["mood_axes"])
+            elif snap.get("mood") is None:
+                axes_dict = dict(snap.get("mood_axes") or {})
+                mood_key = "calm"
+                if axes_dict:
+                    top_ax = max(axes_dict.items(), key=lambda kv: kv[1])[0]
+                    mood_key = {
+                        "joy": "happy",
+                        "anger": "annoyed",
+                        "sadness": "sad",
+                        "sorrow": "sad",
+                        "fear": "anxious",
+                    }.get(top_ax, "calm")
+                snap["mood"] = {
+                    "synced": True,
+                    "source": "companion_live",
+                    "mood": mood_key,
+                    "mood_label": {"happy": "开心", "annoyed": "微烦", "sad": "低落", "anxious": "轻颤"}.get(mood_key, "平静"),
+                    "mood_summary": rs_mood_sum[:280],
+                    "mood_axes": axes_dict,
+                    "baseline": None,
+                    "intensity": None,
+                    "updated_at": None,
+                    "manual_override": False,
+                }
 
         if self._snapshot_cache_ttl_s > 0:
             ts = time.monotonic()

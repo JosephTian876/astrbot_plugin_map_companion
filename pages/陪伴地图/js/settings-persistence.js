@@ -23,6 +23,7 @@ const keys = {
   "llm-world-gen": "llm_provider_world_gen",
   "vision-map-analyze": "vision_provider_map_analyze",
   "image-backend-pref": "image_backend_preference",
+  "companion-image-route": "companion_image_route",
   "enable-art-vision-review": "enable_art_vision_review",
   "enable-online-routing": "enable_online_routing",
   "auto-scene-art": "scene_auto_generate",

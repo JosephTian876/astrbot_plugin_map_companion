@@ -103,6 +103,8 @@ class SceneArtGenerationMixin:
         save_to_companion_album: bool = True,
         prompt_override: str = "",
         base_cache_key: str = "",
+        companion_image_route: str = "",
+        preferred_route: str = "",
     ) -> dict[str, Any]:
         """Generate (or edit / return cached) real AI scene art for the active or target place."""
         eff_scope = "group" if str(scope_kind or "private").strip().lower() == "group" else "private"
@@ -358,6 +360,9 @@ class SceneArtGenerationMixin:
         backend_extra: dict[str, Any] = {}
         if clean_negative:
             backend_extra["negative_prompt"] = clean_negative
+        eff_comp_route = str(companion_image_route or preferred_route or "").strip()
+        if eff_comp_route:
+            backend_extra["preferred_route"] = eff_comp_route
 
         task_receipt: dict[str, Any] = {}
         receipt_token = _IMAGE_TASK_RECEIPT.set(task_receipt)

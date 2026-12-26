@@ -72,6 +72,38 @@ from .role_scope import role_scoped
 class RuntimeConfigService(StateSnapshotMixin):
     """Runtime config domain: public config, settings, UI prefs/themes, avatars, skill tools, offline & health."""
 
+    @staticmethod
+    def _normalize_companion_image_route(value: Any, *, strict: bool = False) -> str:
+        """Normalize optional companion image route ('' = follow global queue, or nai/comfyui/sd_webui/online:<id>)."""
+        if value is None:
+            return ""
+        if strict and not isinstance(value, str):
+            raise ValueError("陪伴生图路线偏好必须为字符串。")
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        if len(raw) > 120 or any(ch in raw for ch in ("\x00", "\r", "\n")):
+            if strict:
+                raise ValueError("陪伴生图路线偏好格式无效。")
+            return ""
+        low = raw.lower()
+        if low in ("auto", "default", "global", "follow_global"):
+            return ""
+        if low in ("nai", "comfyui", "sd_webui"):
+            return low
+        if low.startswith("online:"):
+            ep_id = raw[7:].strip()
+            if not ep_id:
+                if strict:
+                    raise ValueError("在线生图路线缺少端点标识。")
+                return ""
+            return f"online:{ep_id}"
+        if strict:
+            import re as _re
+            if not _re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", raw):
+                raise ValueError("陪伴生图路线偏好包含不支持的字符。")
+        return raw
+
     def _resolve_effective_ui_theme(self, configured_override: str | None = None) -> tuple[str, str]:
         """Resolve UI theme inheriting Cottage's active theme when ``auto_follow_cottage`` is active."""
         raw_cfg = self.config.get("ui_theme", DEFAULT_UI_THEME) if configured_override is None else configured_override
@@ -167,6 +199,9 @@ class RuntimeConfigService(StateSnapshotMixin):
                 if str(self.config.get("image_backend_preference") or "auto").strip().lower()
                 in ("auto", "private_companion", "openai_compatible")
                 else "auto"
+            ),
+            "companion_image_route": "" if is_group else self._normalize_companion_image_route(
+                self.config.get("companion_image_route")
             ),
             "scene_auto_decision_gate": (
                 "off"
@@ -609,6 +644,8 @@ class RuntimeConfigService(StateSnapshotMixin):
                 if pref_val not in ("auto", "private_companion", "openai_compatible"):
                     raise ValueError("请选择可用的绘图服务。")
                 validated_updates[key] = pref_val
+            elif key == "companion_image_route":
+                validated_updates[key] = self._normalize_companion_image_route(value, strict=True)
             elif key == "scene_auto_decision_gate":
                 gate_val = str(value or "auto_jev").strip().lower()
                 validated_updates[key] = "off" if gate_val in ("off", "false", "0", "disabled") else "auto_jev"

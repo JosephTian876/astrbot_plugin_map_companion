@@ -913,37 +913,61 @@ class CepV2AdapterMixin:
         call_kwargs = put_fn.filter_kwargs(offered_kwargs)
         if put_fn.missing_required(3, call_kwargs):
             return {"ok": False, "reason": "api_signature_incompatible"}
+        def _finalize_put_result(res_obj: Any, *, prechecked_current: bool = False) -> dict[str, Any]:
+            if isinstance(res_obj, Mapping):
+                tok = str(res_obj.get("token") or "")
+                if grant:
+                    if not _peer_result_ok(res_obj):
+                        return {"ok": False, "reason": res_obj.get("reason") or res_obj.get("error") or "rejected"}
+                    if api is not self._host_api or (not prechecked_current and not api.current(grant)):
+                        return {"ok": False, "reason": "authorization_changed"}
+                    with self._cache_lock:
+                        self._state_leases[grant["window_id"]] = (
+                            grant["authorization_version"],
+                            time.monotonic() + offered_kwargs["ttl_seconds"],
+                            tok,
+                        )
+                    return {"ok": True, "ttl_seconds": offered_kwargs["ttl_seconds"]}
+                if tok:
+                    self._cep_v2_state_token = tok
+                return {"ok": _peer_result_ok(res_obj), "result": dict(res_obj), "payload": payload}
+            if isinstance(res_obj, str) and res_obj.strip():
+                self._cep_v2_state_token = res_obj.strip()
+                return {"ok": True, "token": self._cep_v2_state_token, "payload": payload}
+            return {"ok": res_obj is True, "payload": payload}
+
         try:
             res = put_fn.call("map", "location", payload, **call_kwargs)
             if inspect.isawaitable(res):
                 try:
-                    task = asyncio.get_running_loop().create_task(res)
-                    task.add_done_callback(lambda t: t.cancelled() or t.exception())
-                    return {"ok": False, "scheduled": True, "reason": "pending"}
+                    loop = asyncio.get_running_loop()
                 except RuntimeError:
                     discard_awaitable(res)
                     return {"ok": False, "reason": "async_requires_loop"}
-            if isinstance(res, Mapping):
-                tok = str(res.get("token") or "")
-                if grant:
-                    if not _peer_result_ok(res):
-                        return {"ok": False, "reason": res.get("reason") or res.get("error") or "rejected"}
-                    if api is not self._host_api or not api.current(grant):
-                        return {"ok": False, "reason": "authorization_changed"}
-                    with self._cache_lock:
-                        self._state_leases[grant["window_id"]] = (
-                        grant["authorization_version"],
-                        time.monotonic() + offered_kwargs["ttl_seconds"],
-                        tok,
-                    )
-                    return {"ok": True, "ttl_seconds": offered_kwargs["ttl_seconds"]}
-                if tok:
-                    self._cep_v2_state_token = tok
-                return {"ok": _peer_result_ok(res), "result": dict(res), "payload": payload}
-            if isinstance(res, str) and res.strip():
-                self._cep_v2_state_token = res.strip()
-                return {"ok": True, "token": self._cep_v2_state_token, "payload": payload}
-            return {"ok": res is True, "payload": payload}
+
+                async def _await_put_and_update_lease() -> None:
+                    try:
+                        awaited = await res
+                    except Exception as async_exc:
+                        diagnostics.logger.debug(
+                            "CEP v2 async put_external_state failed: %s", type(async_exc).__name__
+                        )
+                        return
+                    if grant:
+                        if api is not self._host_api:
+                            return
+                        try:
+                            still_current = await asyncio.to_thread(api.current, grant)
+                        except Exception:
+                            return
+                        if not still_current:
+                            return
+                    _finalize_put_result(awaited, prechecked_current=bool(grant))
+
+                task = loop.create_task(_await_put_and_update_lease())
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())
+                return {"ok": True, "scheduled": True, "reason": "pending"}
+            return _finalize_put_result(res)
         except Exception as exc:
             diagnostics.logger.debug("CEP v2 put_external_state failed: %s", type(exc).__name__)
             return {"ok": False, "reason": "host_unavailable"}

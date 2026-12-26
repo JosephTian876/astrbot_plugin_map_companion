@@ -142,9 +142,9 @@ function makeFakeElement(tag = "div", id = "") {
   return el;
 }
 
-test("PR-S3 Gate C: 100% of _conf_schema.json leaf keys (67/67) are indexed and searchable in Layer 6", () => {
+test("PR-S3 Gate C: 100% of _conf_schema.json leaf keys (68/68) are indexed and searchable in Layer 6", () => {
   const schemaEntries = collectSchemaLeafKeys();
-  assert.equal(schemaEntries.length, 67, `Expected 67 _conf_schema.json leaf keys, got ${schemaEntries.length}`);
+  assert.equal(schemaEntries.length, 68, `Expected 68 _conf_schema.json leaf keys, got ${schemaEntries.length}`);
 
   const items = buildAllSixLayerItems({});
   const settingsLayer = items.filter((item) => item.layer === "settings");

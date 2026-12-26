@@ -238,6 +238,10 @@ class LivingExperienceMixin(MapServiceBase):
         )
         if res.get("claimed_total", 0) > 0:
             self.publish_sse_event("album_updated", {"action": "legacy_claimed", "claimed": res["claimed"]})
+            self.publish_sse_event(
+                "legacy_claimed",
+                {"claimed_total": res["claimed_total"], "claimed": res["claimed"], "role_id": rid},
+            )
             self._schedule_broadcast("scene_update", {"legacy_claimed": res["claimed_total"], "role_id": rid})
         return res
 
