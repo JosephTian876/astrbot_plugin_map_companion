@@ -1842,7 +1842,7 @@ class OfflinePackManager:
         world_cities: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Offline-first city search with live ``geo_gateway.geo_search(mode='city')`` fallback."""
-        local = self.search_cities(query, world_cities=world_cities)
+        local = await asyncio.to_thread(self.search_cities, query, world_cities=world_cities)
         clean_q = str(query or "").strip()
         if local or not clean_q or geo_gateway is None or not hasattr(geo_gateway, "geo_search"):
             return local
@@ -2834,7 +2834,8 @@ class OfflinePackManager:
             await _stage_io(self._publish_pack, part_path, final_path, finish_on_cancel=True)
             job["status"] = "completed"
             job["percent"] = 100.0
-            job["size_bytes"] = await _stage_io(lambda: final_path.stat().st_size, finish_on_cancel=True)
+            final_stat = await _stage_io(final_path.stat, finish_on_cancel=True)
+            job["size_bytes"] = final_stat.st_size
             job["updated_at"] = time.time()
         except asyncio.CancelledError:
             job["status"] = "cancelled"

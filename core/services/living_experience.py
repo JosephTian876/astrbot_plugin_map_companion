@@ -359,7 +359,8 @@ class LivingExperienceMixin(MapServiceBase):
         if place is not None:
             try:
                 eff_tz = self._resolve_role_display_timezone(place, snapshot=ground["comp_snap"])
-                weather_obj = self.weather_service.get_weather_sync(
+                weather_obj = await asyncio.to_thread(
+                    self.weather_service.get_weather_sync,
                     lat=place.lat,
                     lng=place.lng,
                     tz_name=eff_tz,

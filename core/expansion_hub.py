@@ -1004,6 +1004,7 @@ class ExpansionPackHub:
             # Reject invalid custom URLs before publication, without resolving DNS on the loop.
             await asyncio.to_thread(self._validate_download_url, source_url, allow_private=False)
         digest = self._download_digest(clean_id, str(source_url or "").strip(), expected_sha256)
+        partial_bytes = await asyncio.to_thread(self._partial_size, clean_id, digest)
         pause_ev = threading.Event()
         cancel_ev = threading.Event()
         with self._lock:
@@ -1018,7 +1019,7 @@ class ExpansionPackHub:
                 "pack_id": clean_id,
                 "state": "queued",
                 "sha256": digest,
-                "downloaded_bytes": self._partial_size(clean_id, digest),
+                "downloaded_bytes": partial_bytes,
                 "total_bytes": 0,
                 "percent": 0.0,
                 "error": "",

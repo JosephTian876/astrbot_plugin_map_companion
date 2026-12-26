@@ -123,13 +123,12 @@ async def test_blocked_writer_preserves_latest_tile_and_ram_latency(tmp_path, mo
             assert cache.get_mem("key")[0] == b"last"
         elapsed_ms = (time.perf_counter() - t0) * 1000
         assert elapsed_ms < 10.0
-        print("RAM hot reads (50), ms", round(elapsed_ms, 3), cache.stats())
+        assert cache.stats()["mem_entries"] >= 1
     finally:
         release.set()
         await cache.flush_pending_writes()
     assert cache.stats()["pending_disk_bytes"] == 0
     assert DiskMemoryTileCache(tmp_path).get("key")[0] == b"last"
-    print("Flushed", cache.stats())
 
 
 def test_queued_write_cannot_replace_a_newer_sync_write(tmp_path, monkeypatch):

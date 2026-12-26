@@ -111,7 +111,7 @@ class SceneArtGenerationMixin:
         raw_ratio = str(aspect_ratio or "").strip()
         if not raw_ratio:
             try:
-                raw_ratio = str((self.service.get_ui_prefs() or {}).get("scene_art_aspect_ratio") or "").strip()
+                raw_ratio = str(((await asyncio.to_thread(self.service.get_ui_prefs)) or {}).get("scene_art_aspect_ratio") or "").strip()
             except Exception:
                 raw_ratio = ""
         eff_ratio, _target_w, _target_h = resolve_aspect_ratio_dimensions(raw_ratio or "16:9")
@@ -186,8 +186,10 @@ class SceneArtGenerationMixin:
                 or cached_ratio == eff_ratio
             )
             if existing.get("has_art") and ratio_matches:
-                existing["framing"] = self.service.get_scene_art_framing(
-                    cache_key=cache_key, place_id=target_place.place_id
+                existing["framing"] = await asyncio.to_thread(
+                    self.service.get_scene_art_framing,
+                    cache_key=cache_key,
+                    place_id=target_place.place_id,
                 )
                 pin_out = None
                 removed = eff_trigger.startswith("auto") and await asyncio.to_thread(
@@ -243,16 +245,19 @@ class SceneArtGenerationMixin:
 
         base_bytes: bytes | None = None
         if eff_mode == "edit":
-            caps = self.get_scene_art_capabilities(snap)
-            base_found = self._load_scene_edit_base_bytes(
-                cache_key, base_cache_key=base_cache_key, sig_parts=sig_parts
+            caps = await asyncio.to_thread(self.get_scene_art_capabilities, snap)
+            base_found = await asyncio.to_thread(
+                self._load_scene_edit_base_bytes,
+                cache_key,
+                base_cache_key=base_cache_key,
+                sig_parts=sig_parts,
             )
             if base_found is None:
                 return {
                     "ok": False,
                     "code": "edit_base_image_missing",
                     "mode": "edit",
-                    "scene_art": self.get_scene_art_info(snap, include_data_url=False),
+                    "scene_art": await self.get_scene_art_info_async(snap, include_data_url=False),
                     "capabilities": caps,
                     "message": "当前地点尚未生成场景底图，暂无法使用「基于当前图微调」。请先使用「按需求重绘」生成一幅场景图。",
                 }
@@ -261,7 +266,7 @@ class SceneArtGenerationMixin:
                     "ok": False,
                     "code": "edit_instruction_required",
                     "mode": "edit",
-                    "scene_art": self.get_scene_art_info(snap, include_data_url=False),
+                    "scene_art": await self.get_scene_art_info_async(snap, include_data_url=False),
                     "capabilities": caps,
                     "message": "请填写希望基于当前场景图微调的画面需求，或在高级提示词中说明修改方向。",
                 }
@@ -270,7 +275,7 @@ class SceneArtGenerationMixin:
                     "ok": False,
                     "code": "edit_mode_unsupported",
                     "mode": "edit",
-                    "scene_art": self.get_scene_art_info(snap, include_data_url=False),
+                    "scene_art": await self.get_scene_art_info_async(snap, include_data_url=False),
                     "capabilities": caps,
                     "message": str(
                         caps.get("scene_art_edit_reason")
@@ -281,9 +286,14 @@ class SceneArtGenerationMixin:
 
         api = self._host_api_fn()
         controller = None if isinstance(api, ExtensionWindow) else (getattr(api, "controller", None) if api is not None else None)
-        appearance = self._read_role_appearance_hints(controller)
-        today_outfit = self._read_today_outfit(controller)
-        room_visual_details = self._read_current_room_visual_details(snap)
+        def _read_gen_visual_hints_sync() -> tuple[str, str, str]:
+            return (
+                self._read_role_appearance_hints(controller),
+                self._read_today_outfit(controller),
+                self._read_current_room_visual_details(snap),
+            )
+
+        appearance, today_outfit, room_visual_details = await asyncio.to_thread(_read_gen_visual_hints_sync)
 
         eff_comp_route = str(companion_image_route or preferred_route or "").strip()
         refined_note = ""
@@ -422,8 +432,8 @@ class SceneArtGenerationMixin:
                         "mode": "edit",
                         "prompt_mode": eff_prompt_mode,
                         "llm_refine_status": refine_status,
-                        "scene_art": self.get_scene_art_info(snap, include_data_url=False),
-                        "capabilities": self.get_scene_art_capabilities(snap),
+                        "scene_art": await self.get_scene_art_info_async(snap, include_data_url=False),
+                        "capabilities": await asyncio.to_thread(self.get_scene_art_capabilities, snap),
                         "message": msg,
                     }
                 if err_reason and err_reason not in ("image_provider_unavailable", "image_backend_unavailable"):
@@ -435,7 +445,7 @@ class SceneArtGenerationMixin:
                         "mode": eff_mode,
                         "prompt_mode": eff_prompt_mode,
                         "llm_refine_status": refine_status,
-                        "scene_art": self.get_scene_art_info(snap, include_data_url=False),
+                        "scene_art": await self.get_scene_art_info_async(snap, include_data_url=False),
                         "message": format_image_generation_error("场景画作绘制", err_reason),
                     }
                 return {
@@ -446,7 +456,7 @@ class SceneArtGenerationMixin:
                     "mode": eff_mode,
                     "prompt_mode": eff_prompt_mode,
                     "llm_refine_status": refine_status,
-                    "scene_art": self.get_scene_art_info(snap, include_data_url=False),
+                    "scene_art": await self.get_scene_art_info_async(snap, include_data_url=False),
                     "message": (
                         format_image_generation_error("场景画作绘制", err_reason)
                         if err_reason == "image_backend_unavailable"
@@ -621,8 +631,10 @@ class SceneArtGenerationMixin:
         art_info["art_key"] = art_key
         art_info["cache_key"] = effective_cache_key
         art_info["immutable_image_url"] = immutable_art_url
-        art_info["framing"] = self.service.get_scene_art_framing(
-            cache_key=effective_cache_key, place_id=target_place.place_id
+        art_info["framing"] = await asyncio.to_thread(
+            self.service.get_scene_art_framing,
+            cache_key=effective_cache_key,
+            place_id=target_place.place_id,
         )
 
         # Auto-persist into SQLite Travel Journal Album pointing at immutable art_{uuid12}!
@@ -683,7 +695,8 @@ class SceneArtGenerationMixin:
             or clean_custom_note
             or default_album_cap
         )
-        album_entry = self.service.record_album_entry(
+        album_entry = await asyncio.to_thread(
+            self.service.record_album_entry,
             {
                 "world_id": world.world_id,
                 "place_id": album_place_id,
@@ -699,7 +712,7 @@ class SceneArtGenerationMixin:
                 "mood_label": mood_label,
                 "mood_summary": mood_summary,
                 "created_at": created_iso,
-            }
+            },
         )
 
         # Best-effort zero-import registration into private_companion 「产出图库」 (private scope only!)
@@ -1117,10 +1130,14 @@ class SceneArtGenerationMixin:
         provider: str = "",
     ) -> dict[str, Any]:
         """Generate (or reuse disk-cached) AI-illustrated top-down floorplan for an IndoorSpace."""
-        rid, world, space, target_id = self._resolve_target_context(
-            target="indoor", space_id=space_id, world_id=world_id, role_id=role_id
+        rid, world, space, target_id = await asyncio.to_thread(
+            self._resolve_target_context,
+            target="indoor",
+            space_id=space_id,
+            world_id=world_id,
+            role_id=role_id,
         )
-        audience = MediaTarget.resolve(self.service, rid, world.world_id)
+        audience = await asyncio.to_thread(MediaTarget.resolve, self.service, rid, world.world_id)
         assert space is not None
         prompt = compose_floorplan_prompt(
             space,
@@ -1133,7 +1150,7 @@ class SceneArtGenerationMixin:
         struct_bytes: bytes | None = None
         if structure_ref_data_url and str(structure_ref_data_url).strip():
             raw_struct = decode_image_input(data_url=str(structure_ref_data_url).strip())
-            struct_bytes, _, _ = sanitize_and_strip_exif(raw_struct)
+            struct_bytes, _, _ = await asyncio.to_thread(sanitize_and_strip_exif, raw_struct)
 
         # Deterministic cache key for zero-cost repeat hits (when no forced regeneration & no custom refs)
         fp_sig = hashlib.sha256(
@@ -1142,12 +1159,17 @@ class SceneArtGenerationMixin:
         art_key = f"fp_{sanitize_role_slug(space.space_id)[:18]}_{fp_sig}"
 
         if not force and not parsed_refs and struct_bytes is None:
-            cached_img = self._read_image_by_key(
-                self.map_art_dir, art_key, role_id=rid, world_id=world.world_id
+            cached_img = await asyncio.to_thread(
+                self._read_image_by_key,
+                self.map_art_dir,
+                art_key,
+                role_id=rid,
+                world_id=world.world_id,
             )
             if cached_img is not None:
                 raw, mime, etag = cached_img
-                state_upd = self.service.update_backdrop_state(
+                state_upd = await asyncio.to_thread(
+                    self.service.update_backdrop_state,
                     target="indoor",
                     backdrop_mode="ai_art",
                     ai_backdrop_url=f"./api/world/art/{art_key}?v={etag}",
@@ -1212,7 +1234,7 @@ class SceneArtGenerationMixin:
                         "reason": err_reason,
                         **err_extra,
                         "target": "indoor",
-                        "capabilities": self.get_studio_capabilities(role_id=rid),
+                        "capabilities": await asyncio.to_thread(self.get_studio_capabilities, role_id=rid),
                         "message": format_image_generation_error("室内精绘底图", err_reason),
                     }
                 return {
@@ -1221,7 +1243,7 @@ class SceneArtGenerationMixin:
                     "reason": err_reason or "image_backend_unavailable",
                     **err_extra,
                     "target": "indoor",
-                    "capabilities": self.get_studio_capabilities(role_id=rid),
+                    "capabilities": await asyncio.to_thread(self.get_studio_capabilities, role_id=rid),
                     "message": (
                         format_image_generation_error("室内精绘底图", err_reason)
                         if err_reason == "image_backend_unavailable"
@@ -1273,8 +1295,11 @@ class SceneArtGenerationMixin:
             vision_review_telemetry=vision_review_telemetry,
         )
 
-        clean_bytes, _, _ = sanitize_and_strip_exif(raw_bytes, max_bytes=MAX_GENERATED_ARTIFACT_BYTES)
-        mime, _ext, etag = self._write_image_by_key(
+        clean_bytes, _, _ = await asyncio.to_thread(
+            sanitize_and_strip_exif, raw_bytes, max_bytes=MAX_GENERATED_ARTIFACT_BYTES
+        )
+        mime, _ext, etag = await asyncio.to_thread(
+            self._write_image_by_key,
             self.map_art_dir,
             art_key,
             clean_bytes,
@@ -1303,7 +1328,8 @@ class SceneArtGenerationMixin:
                 )
             except Exception:
                 pass
-        ver = self._record_backdrop_version(
+        ver = await asyncio.to_thread(
+            self._record_backdrop_version,
             target="indoor",
             target_id=target_id,
             raw_bytes=clean_bytes,
@@ -1314,7 +1340,8 @@ class SceneArtGenerationMixin:
             media_target=audience,
             max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
         )
-        state_upd = self.service.update_backdrop_state(
+        state_upd = await asyncio.to_thread(
+            self.service.update_backdrop_state,
             target="indoor",
             backdrop_mode="ai_art",
             ai_backdrop_url=f"./api/world/art/{art_key}?v={etag}",
@@ -1358,7 +1385,7 @@ class SceneArtGenerationMixin:
         rid, world, _space, target_id = await asyncio.to_thread(
             self._resolve_target_context, target="vector", world_id=world_id, role_id=role_id
         )
-        audience = MediaTarget.resolve(self.service, rid, world.world_id)
+        audience = await asyncio.to_thread(MediaTarget.resolve, self.service, rid, world.world_id)
         places = await asyncio.to_thread(self.service.storage.list_places, world.world_id)
         prompt = compose_vector_map_prompt(world, places, style_hint=style_hint)
 
@@ -1366,7 +1393,7 @@ class SceneArtGenerationMixin:
         struct_bytes: bytes | None = None
         if structure_ref_data_url and str(structure_ref_data_url).strip():
             raw_struct = decode_image_input(data_url=str(structure_ref_data_url).strip())
-            struct_bytes, _, _ = sanitize_and_strip_exif(raw_struct)
+            struct_bytes, _, _ = await asyncio.to_thread(sanitize_and_strip_exif, raw_struct)
 
         vm_sig = hashlib.sha256(
             f"vectormap|{world.world_id}|{len(places)}|{style_hint.strip()}|{prompt}".encode("utf-8")
@@ -1374,12 +1401,17 @@ class SceneArtGenerationMixin:
         art_key = f"vm_{sanitize_role_slug(world.world_id)[:18]}_{vm_sig}"
 
         if not force and not parsed_refs and struct_bytes is None:
-            cached_img = self._read_image_by_key(
-                self.map_art_dir, art_key, role_id=rid, world_id=world.world_id
+            cached_img = await asyncio.to_thread(
+                self._read_image_by_key,
+                self.map_art_dir,
+                art_key,
+                role_id=rid,
+                world_id=world.world_id,
             )
             if cached_img is not None:
                 raw, mime, etag = cached_img
-                state_upd = self.service.update_backdrop_state(
+                state_upd = await asyncio.to_thread(
+                    self.service.update_backdrop_state,
                     target="vector",
                     backdrop_mode="ai_art",
                     ai_backdrop_url=f"./api/world/art/{art_key}?v={etag}",
@@ -1445,7 +1477,7 @@ class SceneArtGenerationMixin:
                     "reason": err_reason,
                     **err_extra_vm,
                     "target": "vector",
-                    "capabilities": self.get_studio_capabilities(role_id=rid),
+                    "capabilities": await asyncio.to_thread(self.get_studio_capabilities, role_id=rid),
                     "message": format_image_generation_error("手绘地图底图", err_reason),
                 }
             return {
@@ -1454,7 +1486,7 @@ class SceneArtGenerationMixin:
                 "reason": err_reason or "image_backend_unavailable",
                 **err_extra_vm,
                 "target": "vector",
-                "capabilities": self.get_studio_capabilities(role_id=rid),
+                "capabilities": await asyncio.to_thread(self.get_studio_capabilities, role_id=rid),
                 "message": (
                     format_image_generation_error("手绘地图底图", err_reason)
                     if err_reason == "image_backend_unavailable"
@@ -1468,8 +1500,11 @@ class SceneArtGenerationMixin:
             backend_name=backend_name,
             fallback_op_key=art_key,
         )
-        clean_bytes, _, _ = sanitize_and_strip_exif(raw_bytes, max_bytes=MAX_GENERATED_ARTIFACT_BYTES)
-        mime, _ext, etag = self._write_image_by_key(
+        clean_bytes, _, _ = await asyncio.to_thread(
+            sanitize_and_strip_exif, raw_bytes, max_bytes=MAX_GENERATED_ARTIFACT_BYTES
+        )
+        mime, _ext, etag = await asyncio.to_thread(
+            self._write_image_by_key,
             self.map_art_dir,
             art_key,
             clean_bytes,
@@ -1485,7 +1520,8 @@ class SceneArtGenerationMixin:
                 "prompt_preview": prompt[:260],
             },
         )
-        ver = self._record_backdrop_version(
+        ver = await asyncio.to_thread(
+            self._record_backdrop_version,
             target="vector",
             target_id=target_id,
             raw_bytes=clean_bytes,
@@ -1496,7 +1532,8 @@ class SceneArtGenerationMixin:
             media_target=audience,
             max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
         )
-        state_upd = self.service.update_backdrop_state(
+        state_upd = await asyncio.to_thread(
+            self.service.update_backdrop_state,
             target="vector",
             backdrop_mode="ai_art",
             ai_backdrop_url=f"./api/world/art/{art_key}?v={etag}",
@@ -1548,12 +1585,16 @@ class SceneArtGenerationMixin:
         if not mask_data_url or not str(mask_data_url).strip():
             raise ValueError("请先在画布上涂抹需要局部修改的区域。")
 
-        rid, world, space, target_id = self._resolve_target_context(
-            target=target, space_id=space_id, world_id=world_id, role_id=role_id
+        rid, world, space, target_id = await asyncio.to_thread(
+            self._resolve_target_context,
+            target=target,
+            space_id=space_id,
+            world_id=world_id,
+            role_id=role_id,
         )
         tgt = (target or "indoor").strip().lower()
 
-        audience = MediaTarget.resolve(self.service, rid, world.world_id)
+        audience = await asyncio.to_thread(MediaTarget.resolve, self.service, rid, world.world_id)
 
         def verify_target():
             if MediaTarget.resolve(self.service, rid) != audience:
@@ -1583,7 +1624,9 @@ class SceneArtGenerationMixin:
                 )
             )
             if existing_key:
-                loaded = self.get_map_art_bytes(existing_key, role_id=rid, world_id=world.world_id)
+                loaded = await asyncio.to_thread(
+                    self.get_map_art_bytes, existing_key, role_id=rid, world_id=world.world_id
+                )
                 if loaded is not None:
                     base_bytes = loaded[0]
         if base_bytes is None:
@@ -1641,7 +1684,7 @@ class SceneArtGenerationMixin:
                     "reason": err_reason,
                     **err_extra_ed,
                     "target": tgt,
-                    "capabilities": self.get_studio_capabilities(role_id=rid),
+                    "capabilities": await asyncio.to_thread(self.get_studio_capabilities, role_id=rid),
                     "message": format_image_generation_error("局部蒙版改图", err_reason),
                 }
             return {
@@ -1650,7 +1693,7 @@ class SceneArtGenerationMixin:
                 "reason": err_reason or "image_backend_unavailable",
                 **err_extra_ed,
                 "target": tgt,
-                "capabilities": self.get_studio_capabilities(role_id=rid),
+                "capabilities": await asyncio.to_thread(self.get_studio_capabilities, role_id=rid),
                 "message": (
                     format_image_generation_error("局部蒙版改图", err_reason)
                     if err_reason == "image_backend_unavailable"
@@ -1666,7 +1709,8 @@ class SceneArtGenerationMixin:
         )
         clean_final = await asyncio.to_thread(composite_masked_edit, base_bytes, final_bytes, mask_bytes)
         await asyncio.to_thread(verify_target)
-        mime, _ext, etag = self._write_image_by_key(
+        mime, _ext, etag = await asyncio.to_thread(
+            self._write_image_by_key,
             self.map_art_dir,
             art_key,
             clean_final,
@@ -1681,7 +1725,8 @@ class SceneArtGenerationMixin:
                 "prompt_preview": full_prompt[:260],
             },
         )
-        ver = self._record_backdrop_version(
+        ver = await asyncio.to_thread(
+            self._record_backdrop_version,
             target=tgt,
             target_id=target_id,
             raw_bytes=clean_final,
@@ -1692,7 +1737,8 @@ class SceneArtGenerationMixin:
             media_target=audience,
             max_bytes=MAX_GENERATED_ARTIFACT_BYTES,
         )
-        state_upd = self.service.update_backdrop_state(
+        state_upd = await asyncio.to_thread(
+            self.service.update_backdrop_state,
             target=tgt,
             backdrop_mode="ai_art",
             ai_backdrop_url=f"./api/world/art/{art_key}?v={etag}",

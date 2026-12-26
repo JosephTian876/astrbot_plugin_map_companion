@@ -597,7 +597,7 @@ class MemoryChatService(MapServiceBase):
             return receipt["memory_status"]
         if receipt["art_key"] == art_key:
             return receipt["photo_status"]
-        if not receipts.claim_image(receipt, art_key):
+        if not await asyncio.to_thread(receipts.claim_image, receipt, art_key):
             return "already_linked"
         status = "unknown"
         try:

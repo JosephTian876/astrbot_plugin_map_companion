@@ -713,7 +713,7 @@ class MediaBridgeMixin:
         resolved_user_id = str(user_id or "").strip()
         if not resolved_user_id:
             try:
-                snap = self.get_companion_snapshot()
+                snap = await asyncio.to_thread(self.get_companion_snapshot)
                 resolved_user_id = str(snap.get("user_id") or "").strip()
             except Exception:
                 resolved_user_id = ""
@@ -779,11 +779,14 @@ async def invoke_external_album_image_registration(
     path_obj = Path(image_path) if image_path else None
     path_str = str(path_obj) if path_obj is not None else ""
     raw_bytes: bytes | None = bytes(content) if isinstance(content, (bytes, bytearray, memoryview)) else None
-    if raw_bytes is None and path_obj is not None and path_obj.is_file():
-        try:
-            raw_bytes = await asyncio.to_thread(path_obj.read_bytes)
-        except OSError:
-            raw_bytes = None
+    if raw_bytes is None and path_obj is not None:
+        def _read_existing_file(target: Path) -> bytes | None:
+            try:
+                return target.read_bytes() if target.is_file() else None
+            except OSError:
+                return None
+
+        raw_bytes = await asyncio.to_thread(_read_existing_file, path_obj)
 
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes else ""
     clean_cache_key = str(cache_key or "").strip()[:120]

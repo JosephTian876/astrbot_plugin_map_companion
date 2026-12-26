@@ -761,7 +761,7 @@ class SceneArtBackendsMixin:
                 return None
             if isinstance(doc, Mapping) and doc.get("ok") is False:
                 return None
-            return self._coerce_image_bytes(doc)
+            return await asyncio.to_thread(self._coerce_image_bytes, doc)
         try:
             res = await asyncio.to_thread(self._call_read_extension_artifact_sync, api, clean_id, role_id)
         except ArtifactError as exc:
@@ -773,7 +773,7 @@ class SceneArtBackendsMixin:
             return None
         if isinstance(res, Mapping) and res.get("ok") is False:
             return None
-        return self._coerce_image_bytes(res)
+        return await asyncio.to_thread(self._coerce_image_bytes, res)
 
     async def _invoke_cep_v2_extension_image(
         self,
@@ -906,7 +906,7 @@ class SceneArtBackendsMixin:
                 cur = polled
 
             if cur.get("ok") is True and _norm_status(cur) == "completed":
-                raw_bytes = self._coerce_image_bytes(cur)
+                raw_bytes = await asyncio.to_thread(self._coerce_image_bytes, cur)
                 if raw_bytes is None:
                     artifact_id = str(cur.get("artifact_id") or "").strip()
                     if artifact_id:
@@ -1223,7 +1223,7 @@ class SceneArtBackendsMixin:
                             res = fn(**kwargs)
                             if inspect.isawaitable(res):
                                 res = await res
-                            img_bytes = self._coerce_image_bytes(res)
+                            img_bytes = await asyncio.to_thread(self._coerce_image_bytes, res)
                             if img_bytes is not None:
                                 native_mask = bool(
                                     isinstance(res, Mapping) and res.get("native_mask_applied", False)
@@ -1346,7 +1346,7 @@ class SceneArtBackendsMixin:
                                 life_images.generate(context, prompt, **life_kwargs),
                                 timeout=120.0,
                             )
-                            img_bytes = self._coerce_image_bytes(generated)
+                            img_bytes = await asyncio.to_thread(self._coerce_image_bytes, generated)
                             if img_bytes is not None:
                                 self._record_task_receipt(
                                     provider_id="private_companion",
@@ -1459,8 +1459,11 @@ class SceneArtBackendsMixin:
                 if artifacts:
                     art_id = artifacts[0].get("artifact_id")
                     if art_id and hasattr(owner, "store"):
-                        _meta, raw = owner.store.artifact(op_res["scope"], art_id)
-                        coerced = self._coerce_image_bytes(raw)
+                        def _read_native_artifact_sync():
+                            _meta, raw_art = owner.store.artifact(op_res["scope"], art_id)
+                            return self._coerce_image_bytes(raw_art)
+
+                        coerced = await asyncio.to_thread(_read_native_artifact_sync)
                         if coerced is not None:
                             self._record_task_receipt(
                                 provider_id="private_companion",
@@ -1753,16 +1756,19 @@ class SceneArtBackendsMixin:
         )
         sig_parts = _extract_scene_signature_parts(snap)
         cache_key = self._scene_file_key(sig_parts)
-        caps = self.get_scene_art_capabilities(snap)
-        base_found = self._load_scene_edit_base_bytes(
-            cache_key, base_cache_key=base_cache_key, sig_parts=sig_parts
+        caps = await asyncio.to_thread(self.get_scene_art_capabilities, snap)
+        base_found = await asyncio.to_thread(
+            self._load_scene_edit_base_bytes,
+            cache_key,
+            base_cache_key=base_cache_key,
+            sig_parts=sig_parts,
         )
         if base_found is None:
             return {
                 "ok": False,
                 "code": "edit_base_image_missing",
                 "mode": "edit",
-                "scene_art": self.get_scene_art_info(snap, include_data_url=False),
+                "scene_art": await self.get_scene_art_info_async(snap, include_data_url=False),
                 "capabilities": caps,
                 "message": "当前地点尚未生成场景底图，暂无法使用「基于当前图微调」。请先使用「按需求重绘」生成一幅场景图。",
             }
@@ -1771,7 +1777,7 @@ class SceneArtBackendsMixin:
                 "ok": False,
                 "code": "edit_instruction_required",
                 "mode": "edit",
-                "scene_art": self.get_scene_art_info(snap, include_data_url=False),
+                "scene_art": await self.get_scene_art_info_async(snap, include_data_url=False),
                 "capabilities": caps,
                 "message": "请填写希望基于当前场景图微调的画面需求，或在高级提示词中说明修改方向。",
             }
@@ -1780,7 +1786,7 @@ class SceneArtBackendsMixin:
                 "ok": False,
                 "code": "edit_mode_unsupported",
                 "mode": "edit",
-                "scene_art": self.get_scene_art_info(snap, include_data_url=False),
+                "scene_art": await self.get_scene_art_info_async(snap, include_data_url=False),
                 "capabilities": caps,
                 "message": str(
                     caps.get("scene_art_edit_reason")
@@ -1820,9 +1826,14 @@ class SceneArtBackendsMixin:
         )
         api = self._host_api_fn()
         controller = None if isinstance(api, ExtensionWindow) else (getattr(api, "controller", None) if api is not None else None)
-        appearance = self._read_role_appearance_hints(controller)
-        today_outfit = self._read_today_outfit(controller)
-        room_visual_details = self._read_current_room_visual_details(snap)
+        def _read_preview_visual_hints_sync() -> tuple[str, str, str]:
+            return (
+                self._read_role_appearance_hints(controller),
+                self._read_today_outfit(controller),
+                self._read_current_room_visual_details(snap),
+            )
+
+        appearance, today_outfit, room_visual_details = await asyncio.to_thread(_read_preview_visual_hints_sync)
         clean_note = _normalize_custom_note(
             custom_note,
             max_chars=MAX_CUSTOM_NOTE_CHARS,
@@ -1877,8 +1888,8 @@ class SceneArtBackendsMixin:
             override_lighting=override_lighting,
             override_framing=override_framing,
         )
-        caps = self.get_scene_art_capabilities(snap)
-        art_info = self.get_scene_art_info(snap, include_data_url=False)
+        caps = await asyncio.to_thread(self.get_scene_art_capabilities, snap)
+        art_info = await self.get_scene_art_info_async(snap, include_data_url=False)
         return {
             "ok": True,
             "prompt": prompt,

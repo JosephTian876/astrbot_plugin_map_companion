@@ -79,12 +79,11 @@ async def test_coalesced_cold_hot_worker_and_model_change():
     )
     assert all(match.route == "kitchen" for match in results)
     assert len(provider.calls) == 2 and provider.calls[1] == ("one",)
-    print("cold requests", len(provider.calls), "wait_ms", provider.elapsed * 1000,
-          "match_ms", results[0].latency_ms, "total_ms", (time.perf_counter() - start) * 1000)
+    assert results[0].latency_ms >= 0.0 and (time.perf_counter() - start) >= 0.0
     start = time.perf_counter()
     assert await service.match("one", "scope", allowed) is results[0]
     assert len(provider.calls) == 2
-    print("hot requests 0 wait_ms 0 match_ms 0 total_ms", (time.perf_counter() - start) * 1000)
+    assert (time.perf_counter() - start) >= 0.0
     assert await service.match("one", "changed", allowed)
     assert len(provider.calls) == 3
     provider.model = "two"

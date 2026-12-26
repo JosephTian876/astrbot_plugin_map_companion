@@ -137,14 +137,18 @@ class SceneMediaService(SceneSightMixin):
         eff_scope = str(scope or "private").strip().lower()
         if eff_scope != "private":
             return {"arrival_photo": {"triggered": False, "reason": "group_scope_disallowed"}}
-        if arrival_log_id and not self.journey_receipts.resolve(
-            arrival_log_id, world.role_id, world.world_id, dest_place.place_id,
+        if arrival_log_id and not await asyncio.to_thread(
+            self.journey_receipts.resolve,
+            arrival_log_id,
+            world.role_id,
+            world.world_id,
+            dest_place.place_id,
         ):
             return {"arrival_photo": {"triggered": False, "reason": "authorization_changed"}}
         comp_snap = (
             dict(companion_snapshot)
             if isinstance(companion_snapshot, Mapping)
-            else self._get_companion_snapshot_safe(role_id=world.role_id)
+            else await asyncio.to_thread(self._get_companion_snapshot_safe, role_id=world.role_id)
         )
         out: dict[str, Any] = {}
 

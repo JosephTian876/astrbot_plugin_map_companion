@@ -782,7 +782,7 @@ class SceneArtMediaJobsMixin:
         pending_role = self._job_role_key(rid)
         if inflight or pending_role in self._auto_scene_art_pending_roles:
             existing_rec = (
-                self.get_art_job(existing_job_id, role_id=rid)
+                await asyncio.to_thread(self.get_art_job, existing_job_id, role_id=rid)
                 if existing_job_id
                 else {"job_id": "", "status": "running"}
             )
@@ -1007,7 +1007,9 @@ class SceneArtMediaJobsMixin:
                 if wait_for_completion:
                     res = await asyncio.shield(existing_task)
                     return {**res, "job_id": existing_job_id}
-                existing_rec = self.get_art_job(existing_job_id, role_id=role_id) or {"job_id": existing_job_id, "status": "running"}
+                existing_rec = (
+                    await asyncio.to_thread(self.get_art_job, existing_job_id, role_id=role_id)
+                ) or {"job_id": existing_job_id, "status": "running"}
                 return {
                     "ok": True,
                     "accepted": True,

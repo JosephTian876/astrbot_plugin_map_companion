@@ -663,6 +663,7 @@ class MapCompanionPlugin(Star):
         self._registered_dashboard_routes: list[str] = []
         self._companion_retry_task: asyncio.Task[Any] | None = None
         self._companion_backfill_task: asyncio.Task[Any] | None = None
+        self._hd_geo_prewarm_task: asyncio.Task[Any] | None = None
         self._companion_rebind_inflight: bool = False
         self._companion_retry_interval: float = 2.0
         self._companion_retry_max_attempts: int = 30
@@ -1347,7 +1348,8 @@ class MapCompanionPlugin(Star):
             except Exception as exc:
                 logger.debug("Background HD GeoJSON metadata prewarm skipped: %s", type(exc).__name__)
 
-        asyncio.create_task(_bg_prewarm_hd_geo())
+        if self._hd_geo_prewarm_task is None or self._hd_geo_prewarm_task.done():
+            self._hd_geo_prewarm_task = asyncio.create_task(_bg_prewarm_hd_geo())
         if not pure_text_boot and bool(self.service.config.get("enable_standalone_server", True)):
             try:
                 await self.web_server.start()
@@ -1404,7 +1406,9 @@ class MapCompanionPlugin(Star):
         self._companion_retry_task = None
         backfill_task = self._companion_backfill_task
         self._companion_backfill_task = None
-        for bg_task in (retry_task, backfill_task):
+        prewarm_task = self._hd_geo_prewarm_task
+        self._hd_geo_prewarm_task = None
+        for bg_task in (prewarm_task, retry_task, backfill_task):
             if bg_task is not None and not bg_task.done():
                 bg_task.cancel()
                 try:
@@ -3097,11 +3101,16 @@ class MapCompanionPlugin(Star):
             art_key = str(res.get("art_key") or art_info.get("art_key") or art_info.get("cache_key") or "")
             image_path = str(art_info.get("file_path") or "")
             if not image_path and art_key:
-                for ext in ("png", "jpg", "jpeg", "webp"):
-                    cand_p = self.scene_art_bridge.scene_art_dir / f"{art_key}.{ext}"
-                    if cand_p.is_file():
-                        image_path = str(cand_p)
-                        break
+                def _find_scene_art_path(base_dir: Path, key: str) -> str:
+                    for ext in ("png", "jpg", "jpeg", "webp"):
+                        cand_p = base_dir / f"{key}.{ext}"
+                        if cand_p.is_file():
+                            return str(cand_p)
+                    return ""
+
+                image_path = await asyncio.to_thread(
+                    _find_scene_art_path, self.scene_art_bridge.scene_art_dir, art_key
+                )
             sender_id = ""
             get_sender = getattr(event, "get_sender_id", None)
             if callable(get_sender):

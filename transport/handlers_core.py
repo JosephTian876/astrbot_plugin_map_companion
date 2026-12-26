@@ -1723,15 +1723,34 @@ def static_etag(path: Path) -> str:
     return f'"{st.st_size:x}-{int(st.st_mtime_ns):x}"'
 
 
+def _stat_static_index_sync(index_path: Path) -> str | None:
+    if not index_path.exists():
+        return None
+    return static_etag(index_path)
+
+
+def _probe_static_file_sync(pages_dir: Path, rel: str) -> tuple[str, Path | None, str, int, int]:
+    """Resolve and stat a static frontend file off the event loop in one syscall."""
+    root_resolved = pages_dir.resolve()
+    candidate = (root_resolved / rel).resolve()
+    if root_resolved != candidate and root_resolved not in candidate.parents:
+        return "forbidden", None, "", 0, 0
+    if not candidate.exists() or not candidate.is_file():
+        return "not_found", None, "", 0, 0
+    st = candidate.stat()
+    etag = f'"{st.st_size:x}-{int(st.st_mtime_ns):x}"'
+    return "ok", candidate, etag, int(st.st_size), int(st.st_mtime_ns)
+
+
 @route_handler("static_index")
 async def static_index(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     index_path = ctx.pages_dir / "index.html"
-    if not index_path.exists():
+    etag = await asyncio.to_thread(_stat_static_index_sync, index_path)
+    if etag is None:
         return text_result(
             "MapCompanion backend is running. Place frontend files under pages/陪伴地图/index.html.",
             "text/plain",
         )
-    etag = static_etag(index_path)
     headers = {"Cache-Control": "no-cache", "ETag": etag}
     if req.if_none_match(etag):
         return empty(304, headers=headers)
@@ -1745,11 +1764,12 @@ async def static_file(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         return await static_index(ctx, req)
     if ".." in Path(rel).parts:
         return err("Forbidden path", 403)
-    root_resolved = ctx.pages_dir.resolve()
-    candidate = (root_resolved / rel).resolve()
-    if root_resolved != candidate and root_resolved not in candidate.parents:
+    status_kind, candidate, etag, file_size, file_mtime_ns = await asyncio.to_thread(
+        _probe_static_file_sync, ctx.pages_dir, rel
+    )
+    if status_kind == "forbidden":
         return err("Forbidden path", 403)
-    if not candidate.exists() or not candidate.is_file():
+    if status_kind != "ok" or candidate is None:
         return err("Not found", 404)
     ext = candidate.suffix.lower()
     if ext == ".glb":
@@ -1758,7 +1778,6 @@ async def static_file(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         ctype = "application/octet-stream"
     else:
         ctype, _ = mimetypes.guess_type(str(candidate))
-    etag = static_etag(candidate)
     headers: dict[str, str] = {"ETag": etag}
     v_tag = str(req.q("v") or "").strip()
     rel_posix = rel.replace("\\", "/")
@@ -1775,9 +1794,8 @@ async def static_file(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     if req.if_none_match(etag):
         return empty(304, headers=headers)
     if req.accepts_gzip() and ext in _COMPRESSIBLE_STATIC_EXTS:
-        st = candidate.stat()
-        if 1024 <= st.st_size <= 2_500_000:
-            gz_key = (str(candidate), st.st_size, int(st.st_mtime_ns))
+        if 1024 <= file_size <= 2_500_000:
+            gz_key = (str(candidate), file_size, file_mtime_ns)
             gz_bytes = _static_gzip_cache_get(gz_key)
             if gz_bytes is None:
                 raw_bytes = await asyncio.to_thread(candidate.read_bytes)

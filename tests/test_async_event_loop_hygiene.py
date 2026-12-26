@@ -96,13 +96,120 @@ _BLOCKING_FULL_NAMES = frozenset(
 
 _BLOCKING_PREFIXES = ("requests.", "http.client.")
 
+# Direct synchronous filesystem / SQLite primitives forbidden inside non-test async def
+_DIRECT_FS_SQLITE_TAILS = frozenset(
+    {
+        "read_bytes",
+        "write_bytes",
+        "read_text",
+        "write_text",
+        "exists",
+        "is_file",
+        "is_dir",
+        "stat",
+        "lstat",
+        "iterdir",
+        "glob",
+        "rglob",
+        "mkdir",
+        "unlink",
+        "rmdir",
+        "rename",
+        "touch",
+        "chmod",
+        "listdir",
+        "makedirs",
+        "scandir",
+        "walk",
+        "copy2",
+        "copyfile",
+        "rmtree",
+    }
+)
 
-def _iter_prod_python_files() -> list[Path]:
+_DIRECT_FS_SQLITE_FULL = frozenset(
+    {
+        "open",
+        "sqlite3.connect",
+        "os.path.exists",
+        "os.path.isfile",
+        "os.path.isdir",
+        "os.path.getsize",
+        "os.stat",
+        "os.listdir",
+        "os.makedirs",
+        "os.remove",
+        "os.unlink",
+        "os.replace",
+        "os.rename",
+        "shutil.copy",
+        "shutil.copy2",
+        "shutil.copyfile",
+        "shutil.rmtree",
+        "shutil.move",
+        "Path.open",
+    }
+)
+
+# Known synchronous file / SQLite / heavy-IO helper functions across the codebase
+_SYNC_IO_HELPER_TAILS = frozenset(
+    {
+        "_read_image_by_key",
+        "_write_image_by_key",
+        "_load_scene_edit_base_bytes",
+        "_coerce_image_bytes",
+        "_resolve_scene_art_entry",
+        "get_scene_art_info",
+        "get_scene_art_capabilities",
+        "get_studio_capabilities",
+        "_record_backdrop_version",
+        "update_backdrop_state",
+        "_read_role_appearance_hints",
+        "_read_today_outfit",
+        "_read_current_room_visual_details",
+        "_read_scene_meta",
+        "_find_image_by_key",
+        "_load_history_index",
+        "get_map_art_bytes",
+        "resolve_active_context",
+        "_resolve_target_indoor_space",
+        "_resolve_indoor_for_place",
+        "get_art_job",
+        "get_ui_prefs",
+        "get_scene_art_framing",
+        "record_album_entry",
+        "static_etag",
+        "_partial_size",
+        "search_cities",
+        "get_weather_sync",
+        "claim_image",
+        "arrival_log",
+        "_resolve_upstream",
+        "_public_config",
+    }
+)
+
+_SYNC_IO_HELPER_SUFFIXES = (
+    "MediaTarget.resolve",
+    "journey_receipts.resolve",
+    "offline_packs.update_settings",
+)
+
+
+def _iter_all_python_files() -> list[Path]:
     files: list[Path] = []
     for path in sorted(PLUGIN_ROOT.rglob("*.py")):
         rel_parts = path.relative_to(PLUGIN_ROOT).parts
         if any(part in _SKIP_DIR_PARTS for part in rel_parts):
             continue
+        files.append(path)
+    return files
+
+
+def _iter_prod_python_files() -> list[Path]:
+    files: list[Path] = []
+    for path in _iter_all_python_files():
+        rel_parts = path.relative_to(PLUGIN_ROOT).parts
         if "tests" in rel_parts or path.name.startswith("test_"):
             continue
         files.append(path)
@@ -119,34 +226,43 @@ def _call_dotted_name(node: ast.AST) -> str:
 
 
 def _is_offload_wrapper(dotted: str) -> bool:
-    return dotted in {"asyncio.to_thread", "loop.run_in_executor"} or dotted.endswith(".run_in_executor")
+    return (
+        dotted in {"asyncio.to_thread", "loop.run_in_executor", "_stage_io"}
+        or dotted.endswith(".run_in_executor")
+    )
 
 
 def _is_forbidden_blocking_call(dotted: str) -> bool:
     if not dotted:
         return False
     tail = dotted.split(".")[-1]
-    if dotted in _BLOCKING_FULL_NAMES:
+    if dotted in _BLOCKING_FULL_NAMES or dotted in _DIRECT_FS_SQLITE_FULL:
         return True
     if any(dotted.startswith(prefix) for prefix in _BLOCKING_PREFIXES):
         return True
-    if tail in _BLOCKING_CALL_TAILS:
+    if tail in _BLOCKING_CALL_TAILS or tail in _DIRECT_FS_SQLITE_TAILS or tail in _SYNC_IO_HELPER_TAILS:
+        return True
+    if ".storage." in dotted:
+        return True
+    if any(dotted == suf or dotted.endswith("." + suf) for suf in _SYNC_IO_HELPER_SUFFIXES):
         return True
     return False
 
 
 # ---------------------------------------------------------------------------
-# 1. cloud.astrbot.app Static Compliance Guardrails
+# 1. cloud.astrbot.app Static Compliance Guardrails (FULL REPO incl. tests/)
 # ---------------------------------------------------------------------------
 def test_cloud_astrbot_app_zero_logging_print_dunder_del() -> None:
+    all_files = _iter_all_python_files()
     prod_files = _iter_prod_python_files()
-    assert len(prod_files) >= 50, f"Expected full repo Python scan, got only {len(prod_files)} files"
+    assert len(prod_files) >= 50, f"Expected full repo Python scan, got only {len(prod_files)} prod files"
+    assert len(all_files) > len(prod_files), "Expected tests/ Python files to be included in compliance scan"
 
     logging_hits: list[str] = []
     print_hits: list[str] = []
     del_hits: list[str] = []
 
-    for path in prod_files:
+    for path in all_files:
         rel = path.relative_to(PLUGIN_ROOT).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
         for node in ast.walk(tree):
@@ -165,9 +281,9 @@ def test_cloud_astrbot_app_zero_logging_print_dunder_del() -> None:
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "__del__":
                 del_hits.append(f"{rel}:{node.lineno} def __del__")
 
-    assert logging_hits == [], f"Forbidden stdlib logging usage found: {logging_hits}"
-    assert print_hits == [], f"Forbidden print() calls found in production code: {print_hits}"
-    assert del_hits == [], f"Forbidden __del__ finalizers found in production code: {del_hits}"
+    assert logging_hits == [], f"Forbidden stdlib logging usage found across repo: {logging_hits}"
+    assert print_hits == [], f"Forbidden print() calls found across repo (including tests/): {print_hits}"
+    assert del_hits == [], f"Forbidden __del__ finalizers found across repo: {del_hits}"
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +334,85 @@ def test_zero_direct_blocking_io_calls_inside_async_defs() -> None:
                                 )
 
     assert violations == [], f"Blocking I/O or sync get_engine_status inside async def: {violations}"
+
+
+# Narrow allowlist for sync helpers that either never touch disk on the async call path
+# (e.g. _to_dashboard_response after kind=='file' is handled in _to_dashboard_response_async),
+# schedule async work on the running loop (emit_memory_capsule / schedule_prewarm_active_city_edges),
+# or run once during standalone CLI bootstrap before the server starts (standalone_data_dir).
+_TRANSITIVE_ASYNC_SAFE_ALLOWLIST = frozenset(
+    {
+        "get", "set", "pop", "update", "clear", "close", "open", "keys", "values", "items",
+        "start", "stop", "run", "read", "write", "flush", "send", "put", "delete", "list",
+        "add", "remove", "append", "extend", "copy", "format", "join", "split", "strip",
+        "replace", "match", "search", "sub", "encode", "decode", "loads", "dumps",
+        "info", "debug", "warning", "error", "exception", "cancel", "done", "result",
+        "to_dict", "from_dict", "to_json", "as_posix", "resolve", "relative_to",
+        "current", "_retire",
+        "publish_sse_event", "_schedule_broadcast", "emit_memory_capsule", "_emit_arrival_capsule_payload",
+        "schedule_prewarm_active_city_edges", "resolve_canonical_role_id", "private_owner",
+        "is_connected", "get_backend_availability", "_is_llm_refine_available",
+        "_is_image_backend_patched", "_resolve_role_display_timezone", "_user_home_dict",
+        "_to_dashboard_response", "standalone_data_dir",
+        # Async methods whose name collides with a sync helper on a different class:
+        "on_presence_interaction", "update_settings",
+    }
+)
+
+
+def test_zero_transitive_sync_file_or_sqlite_helpers_inside_async_defs() -> None:
+    """Dynamically discover all sync helpers performing FS/SQLite I/O and forbid direct async calls."""
+    prod_files = _iter_prod_python_files()
+    parsed: list[tuple[str, ast.AST]] = []
+    direct_io_sync_funcs: set[str] = set()
+
+    for path in prod_files:
+        rel = path.relative_to(PLUGIN_ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        parsed.append((rel, tree))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    dotted = _call_dotted_name(sub.func)
+                    tail = dotted.split(".")[-1] if dotted else ""
+                    if (
+                        dotted in _DIRECT_FS_SQLITE_FULL
+                        or tail in _DIRECT_FS_SQLITE_TAILS
+                        or ".storage." in dotted
+                    ):
+                        direct_io_sync_funcs.add(node.name)
+                        break
+
+    assert len(direct_io_sync_funcs) >= 30, "Expected transitive scanner to discover sync I/O helpers"
+
+    violations: list[str] = []
+    for rel, tree in parsed:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.AsyncFunctionDef):
+                continue
+
+            def _scan_transitive(cur: ast.AST, fn_name: str = node.name) -> None:
+                for child in ast.iter_child_nodes(cur):
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        continue
+                    if isinstance(child, ast.Call):
+                        dotted = _call_dotted_name(child.func)
+                        if _is_offload_wrapper(dotted):
+                            for arg in child.args[1:]:
+                                _scan_transitive(arg, fn_name)
+                            for kw in child.keywords:
+                                _scan_transitive(kw.value, fn_name)
+                            continue
+                        tail = dotted.split(".")[-1] if dotted else ""
+                        if tail in direct_io_sync_funcs and tail not in _TRANSITIVE_ASYNC_SAFE_ALLOWLIST:
+                            violations.append(f"{rel}:{child.lineno} ({fn_name}) -> {dotted}")
+                    _scan_transitive(child, fn_name)
+
+            _scan_transitive(node)
+
+    assert violations == [], f"Transitive sync file/SQLite helper called inside async def: {violations}"
 
 
 def test_get_engine_status_defaults_safe_and_never_calls_sync_probe() -> None:

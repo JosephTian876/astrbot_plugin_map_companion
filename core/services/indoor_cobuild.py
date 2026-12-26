@@ -83,16 +83,22 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         data = dict(payload or {})
         kind = str(data.get("kind") or data.get("action") or "room_interact").strip().lower()
         actor = "bot" if str(data.get("actor") or "user").strip().lower() == "bot" else "user"
-        rid, world, presence, current_place = self.resolve_active_context(
-            data.get("role_id"), data.get("world_id")
-        )
-        space, target_place = self._resolve_target_indoor_space(
-            world_id=world.world_id,
-            role_id=rid,
-            current_place=current_place,
-            space_id=str(data.get("space_id") or "").strip() or None,
-            place_id=str(data.get("place_id") or "").strip() or None,
-            place_name=str(data.get("place_name") or "").strip() or None,
+        def _resolve_interaction_target_sync():
+            r_id, w, pres, cur_pl = self.resolve_active_context(
+                data.get("role_id"), data.get("world_id")
+            )
+            sp, tgt_pl = self._resolve_target_indoor_space(
+                world_id=w.world_id,
+                role_id=r_id,
+                current_place=cur_pl,
+                space_id=str(data.get("space_id") or "").strip() or None,
+                place_id=str(data.get("place_id") or "").strip() or None,
+                place_name=str(data.get("place_name") or "").strip() or None,
+            )
+            return r_id, w, pres, cur_pl, sp, tgt_pl
+
+        rid, world, presence, current_place, space, target_place = await asyncio.to_thread(
+            _resolve_interaction_target_sync
         )
         room_id = str(data.get("room_id") or presence.room_id or (space.rooms[0].room_id if space.rooms else "")).strip()
         target_room = space.find_room(room_id) or (space.rooms[0] if space.rooms else None)
@@ -499,16 +505,22 @@ class IndoorCobuildService(IndoorEditingMixin, SpatialHooksMixin):
         self, payload: Mapping[str, Any], *, _proposal: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Atomic non-destructive co-build endpoint & LLM tool backend with autonomy gate & history."""
-        rid, world, presence, current_place = self.resolve_active_context(
-            payload.get("role_id"), payload.get("world_id")
-        )
-        space, target_place = self._resolve_target_indoor_space(
-            world_id=world.world_id,
-            role_id=rid,
-            current_place=current_place,
-            space_id=str(payload.get("space_id") or "").strip() or None,
-            place_id=str(payload.get("place_id") or "").strip() or None,
-            place_name=str(payload.get("place_name") or "").strip() or None,
+        def _resolve_cobuild_target_sync():
+            r_id, w, pres, cur_pl = self.resolve_active_context(
+                payload.get("role_id"), payload.get("world_id")
+            )
+            sp, tgt_pl = self._resolve_target_indoor_space(
+                world_id=w.world_id,
+                role_id=r_id,
+                current_place=cur_pl,
+                space_id=str(payload.get("space_id") or "").strip() or None,
+                place_id=str(payload.get("place_id") or "").strip() or None,
+                place_name=str(payload.get("place_name") or "").strip() or None,
+            )
+            return r_id, w, pres, cur_pl, sp, tgt_pl
+
+        rid, world, presence, current_place, space, target_place = await asyncio.to_thread(
+            _resolve_cobuild_target_sync
         )
 
         raw_ops = payload.get("operations")

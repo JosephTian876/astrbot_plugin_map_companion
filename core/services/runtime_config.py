@@ -546,8 +546,10 @@ class RuntimeConfigService(StateSnapshotMixin):
         if scope != "private":
             state = await self.get_state(scope="group")
             return {
-                "refused": True, "config": self._public_config(scope="group"),
-                "scene_snapshot": state["scene_snapshot"], "world": state["world"],
+                "refused": True,
+                "config": await asyncio.to_thread(self._public_config, scope="group"),
+                "scene_snapshot": state["scene_snapshot"],
+                "world": state["world"],
             }
         rid = self._scoped_role_id() or self._primary_role_id()
         before = await asyncio.to_thread(self.storage.get_presence, rid)
@@ -792,8 +794,9 @@ class RuntimeConfigService(StateSnapshotMixin):
             )
         self.geo_gateway.update_config(changed)
         if "offline_packs_dir" in changed or "offline_auto_fallback" in changed:
-            self.offline_packs.update_settings(
-                {k: changed[k] for k in ("offline_packs_dir", "offline_auto_fallback") if k in changed}
+            await asyncio.to_thread(
+                self.offline_packs.update_settings,
+                {k: changed[k] for k in ("offline_packs_dir", "offline_auto_fallback") if k in changed},
             )
 
         sync_errors = []
@@ -862,13 +865,14 @@ class RuntimeConfigService(StateSnapshotMixin):
                 },
             )
         config = await asyncio.to_thread(self._config_for_world, world, scope)
+        ui_prefs = await asyncio.to_thread(self.get_ui_prefs)
         return {
             "settings_revision": revision,
             "host_status": host_status,
             "sync_warnings": sync_errors,
             "world": world.to_dict(),
             "config": config,
-            "ui_prefs": self.get_ui_prefs(),
+            "ui_prefs": ui_prefs,
             "engine_status": engine_status,
             "scene_snapshot": snapshot.to_dict(),
             "avatar": None if is_group else char_av,

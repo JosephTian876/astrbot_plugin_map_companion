@@ -897,7 +897,7 @@ class MapGatewayMount:
         if reject_status or sub_raw is None:
             return _json_error("不允许访问该地图代理路径", 403, code="map_proxy_path_forbidden")
 
-        upstream, auth_token, running = self._resolve_upstream()
+        upstream, auth_token, running = await asyncio.to_thread(self._resolve_upstream)
         if not running or not upstream:
             return _json_error(
                 "陪伴地图服务未启动",
@@ -1033,7 +1033,7 @@ class MapGatewayMount:
         if reject_status or sub_raw not in ("/ws", "/"):
             return _json_error("不允许访问该地图 WebSocket 路径", 403, code="map_proxy_path_forbidden")
 
-        upstream, auth_token, running = self._resolve_upstream()
+        upstream, auth_token, running = await asyncio.to_thread(self._resolve_upstream)
         if not running or not upstream:
             return _json_error("陪伴地图服务未启动", 503, code="map_companion_unavailable")
 

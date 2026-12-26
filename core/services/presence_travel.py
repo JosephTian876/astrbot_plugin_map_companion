@@ -932,8 +932,12 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             arrived_presence = res_pres
             origin_pid, all_places = extra
             if not is_group and not arrival_log_id:
-                arrival_log_id = self.journey_receipts.arrival_log(
-                    str(fresh_presence.transit.get("journey_id") or ""), rid, world.world_id, final_place.place_id,
+                arrival_log_id = await asyncio.to_thread(
+                    self.journey_receipts.arrival_log,
+                    str(fresh_presence.transit.get("journey_id") or ""),
+                    rid,
+                    world.world_id,
+                    final_place.place_id,
                 )
             self._schedule_broadcast(
                 "scene_update",
@@ -1416,9 +1420,12 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                         )
                         self.publish_sse_event("itinerary_updated", itin_doc)
                         if not arrival_log_id:
-                            arrival_log_id = self.journey_receipts.arrival_log(
-                                str((updated.transit or {}).get("journey_id") or ""), world.role_id,
-                                world.world_id, final_place.place_id,
+                            arrival_log_id = await asyncio.to_thread(
+                                self.journey_receipts.arrival_log,
+                                str((updated.transit or {}).get("journey_id") or ""),
+                                world.role_id,
+                                world.world_id,
+                                final_place.place_id,
                             )
                         if not arrival_log_id:
                             continue
