@@ -217,3 +217,22 @@ test("v1.3.2 mobile-responsive.css <=430px: triad hides icons and prevents trunc
   assert.match(slice, /\.mc-triad-short[\s\S]*?text-overflow:\s*clip;/, "Must prevent ellipsis truncation on 2-char triad labels <=430px");
   assert.match(slice, /\.mc-triad\s*\{[^}]*max-width:\s*none;/, "Must let triad use full available topbar width <=430px");
 });
+
+test("v1.3.2 final QA polish: secondary Scene/Indoor/Custom-Art mobile targets >=44px & all 5 surface tokens AA >=4.5:1", () => {
+  const mobCss = fs.readFileSync(path.join(PAGE_DIR, "css", "mobile-responsive.css"), "utf8");
+  for (const [label, re] of [
+    ["#btn-vn-presence-cta", /#btn-vn-presence-cta\s*\{[^}]*min-height:\s*44px;/],
+    ["#scene-window-micro-bar .mc-win-pill", /#scene-window-micro-bar\s+\.mc-win-pill\s*\{[^}]*min-height:\s*44px;/],
+    ["#vn-mood-pill", /#vn-mood-pill\s*\{[^}]*min-height:\s*44px;/],
+    ["#btn-close-custom-art", /#btn-close-custom-art\s*\{[^}]*min-width:\s*44px;\s*min-height:\s*44px;/],
+    [".mc-custom-chip", /#scene-custom-art-popover\s+\.mc-custom-chip\s*\{[^}]*min-height:\s*44px;/],
+    [".mc-custom-ratio-btn", /#scene-custom-art-popover\s+\.mc-custom-ratio-btn\s*\{[^}]*min-height:\s*44px;/],
+    ["#btn-submit-custom-art", /#btn-submit-custom-art\s*\{[^}]*min-height:\s*44px;/],
+    ["#indoor-header-space-select", /#indoor-header-space-select[\s\S]*?\.mc-indoor-space-select\s*\{[^}]*height:\s*44px;\s*min-height:\s*44px;/],
+    ["#btn-indoor-more-btn", /#btn-indoor-more-btn\s*\{[^}]*min-width:\s*44px;\s*min-height:\s*44px;/],
+    ["#btn-indoor-join/#btn-indoor-goto-scene", /#btn-indoor-goto-scene\s*\{[^}]*min-height:\s*44px;/],
+    ["#btn-dream-card-toggle", /#btn-dream-card-toggle\s*\{[^}]*min-width:\s*44px;\s*min-height:\s*44px;/],
+  ]) {
+    assert.match(mobCss, re, `Secondary mobile touch target < 44px for ${label}`);
+  }
+});

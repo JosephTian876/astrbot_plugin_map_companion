@@ -2519,10 +2519,42 @@
 }
 
 :root.mc-mobile-ui #scene-custom-art-popover .mc-custom-art-submit,
-:root[data-embed="android"] #scene-custom-art-popover .mc-custom-art-submit {
+:root[data-embed="android"] #scene-custom-art-popover .mc-custom-art-submit,
+:root.mc-mobile-ui #btn-submit-custom-art,
+:root[data-embed="android"] #btn-submit-custom-art {
   width: 100%;
   justify-content: center;
-  min-height: 40px;
+  min-height: 44px;
+}
+
+:root.mc-mobile-ui #btn-close-custom-art,
+:root[data-embed="android"] #btn-close-custom-art {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+:root.mc-mobile-ui #scene-custom-art-popover .mc-custom-chip,
+:root[data-embed="android"] #scene-custom-art-popover .mc-custom-chip {
+  min-height: 44px;
+  padding: 8px 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+:root.mc-mobile-ui #scene-custom-art-popover .mc-custom-ratio-btn,
+:root[data-embed="android"] #scene-custom-art-popover .mc-custom-ratio-btn {
+  min-height: 44px;
+  padding: 8px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 /* 中央插画 / 明信片弹性舞台（safe center 独立滚动缓冲，永远与顶栏/底部叙事条互不重叠且绝不硬裁切） */
@@ -2815,13 +2847,25 @@
 }
 
 :root.mc-mobile-ui #view-scene .mc-vn-card-head .mc-action-row .mc-btn,
-:root[data-embed="android"] #view-scene .mc-vn-card-head .mc-action-row .mc-btn {
-  min-height: 30px;
-  height: 30px;
-  padding: 0 10px;
-  font-size: 11.5px;
+:root[data-embed="android"] #view-scene .mc-vn-card-head .mc-action-row .mc-btn,
+:root.mc-mobile-ui #view-scene #btn-vn-presence-cta,
+:root[data-embed="android"] #view-scene #btn-vn-presence-cta {
+  min-height: 44px;
+  height: 44px;
+  padding: 0 12px;
+  font-size: 12px;
   border-radius: var(--mc-r-pill);
   white-space: nowrap;
+}
+
+:root.mc-mobile-ui #view-scene #vn-mood-pill,
+:root[data-embed="android"] #view-scene #vn-mood-pill {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 :root.mc-mobile-ui #view-scene .mc-vn-reading,
@@ -2888,10 +2932,10 @@
 
 :root.mc-mobile-ui #scene-window-micro-bar .mc-win-pill,
 :root[data-embed="android"] #scene-window-micro-bar .mc-win-pill {
-  min-height: 32px;
-  height: 32px;
-  padding: 4px 6px;
-  font-size: 11.5px;
+  min-height: 44px;
+  height: 44px;
+  padding: 6px 8px;
+  font-size: 12px;
   border-radius: var(--mc-r-pill);
   justify-content: center;
   white-space: nowrap;
@@ -3088,7 +3132,7 @@
   display: none;
 }
 
-/* 移动端单行 48px 建筑画册风室内顶栏（左：胶囊空间选择器，右：[布置] + [⋯]） */
+/* 移动端单行 48px 建筑画册风室内顶栏（左：胶囊空间选择器，右：[布置] + [⋯]，内含全部 >=44px 触控热区） */
 :root.mc-mobile-ui #indoor-mode-header,
 :root[data-embed="android"] #indoor-mode-header {
   display: flex;
@@ -3099,8 +3143,8 @@
   height: 48px;
   min-height: 48px;
   max-height: 48px;
-  padding: 6px 12px;
-  gap: 8px;
+  padding: 2px 10px;
+  gap: 6px;
   overflow: visible;
   background: var(--mc-surface);
   border-bottom: 1px solid var(--mc-line);
@@ -3130,12 +3174,14 @@
   position: relative;
 }
 
+:root.mc-mobile-ui #indoor-header-space-select,
+:root[data-embed="android"] #indoor-header-space-select,
 :root.mc-mobile-ui #indoor-mode-header .mc-indoor-space-select,
 :root[data-embed="android"] #indoor-mode-header .mc-indoor-space-select {
   width: 100%;
   max-width: 100%;
-  height: 36px;
-  min-height: 36px;
+  height: 44px;
+  min-height: 44px;
   padding: 0 30px 0 12px;
   border-radius: var(--mc-r-pill);
   font-size: max(16px, 1em);
@@ -3175,9 +3221,9 @@
 :root[data-embed="android"] #indoor-mode-header .mc-indoor-mode-right button {
   position: relative;
   flex-shrink: 0;
-  height: 36px;
-  min-height: 36px;
-  min-width: 36px;
+  height: 44px;
+  min-height: 44px;
+  min-width: 44px;
   padding: 0 12px;
   border-radius: var(--mc-r-pill);
   font-size: 13px;
@@ -3187,7 +3233,10 @@
 
 :root.mc-mobile-ui #indoor-mode-header #btn-indoor-more-btn,
 :root[data-embed="android"] #indoor-mode-header #btn-indoor-more-btn {
-  width: 36px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0;
   justify-content: center;
   font-size: 16px;
@@ -3497,15 +3546,28 @@
 }
 
 :root.mc-mobile-ui #mc-indoor-footer-slot > .mc-action-row .mc-btn,
-:root[data-embed="android"] #mc-indoor-footer-slot > .mc-action-row .mc-btn {
-  min-height: 40px;
-  padding: 6px 10px;
+:root[data-embed="android"] #mc-indoor-footer-slot > .mc-action-row .mc-btn,
+:root.mc-mobile-ui #btn-indoor-join,
+:root[data-embed="android"] #btn-indoor-join,
+:root.mc-mobile-ui #btn-indoor-goto-scene,
+:root[data-embed="android"] #btn-indoor-goto-scene {
+  min-height: 44px;
+  padding: 8px 10px;
   font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   border-radius: var(--mc-r-subcard);
+}
+
+:root.mc-mobile-ui #btn-dream-card-toggle,
+:root[data-embed="android"] #btn-dream-card-toggle {
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 /* 家具互动气泡在移动端固定贴底展示，绝不裁切出屏 */
