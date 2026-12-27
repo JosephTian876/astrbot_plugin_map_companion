@@ -3,7 +3,8 @@
 import {
   COTTAGE_PAGE_NAME, COTTAGE_PLUGIN_NAME, COTTAGE_PLUGIN_VIEW_HASH,
   DEFAULT_PENDING_MAP_INTENT_TTL_MS, MEMORY_PAGE_NAME, MEMORY_PLUGIN_NAME,
-  MEMORY_PLUGIN_VIEW_HASH, PENDING_MAP_INTENT_KEY, buildCottageDashboardUrl,
+  MEMORY_PLUGIN_VIEW_HASH, PENDING_MAP_INTENT_KEY, appendQueryToHashUrl,
+  buildCottageDashboardUrl, buildCottageDeepLinkQuery,
   buildMemoryDashboardUrl, buildMemoryGalaxyQuery, buildMemoryGalaxyQueryObject, clearPendingMapIntent,
   consumePendingMapIntent, computeDreamCardLayoutMetrics, createDreamCardLayoutManager,
   dispatchMemoryGalaxyJump, dispatchThreeContextNavigation,
@@ -16,7 +17,8 @@ import {
 export {
   COTTAGE_PAGE_NAME, COTTAGE_PLUGIN_NAME, COTTAGE_PLUGIN_VIEW_HASH,
   DEFAULT_PENDING_MAP_INTENT_TTL_MS, MEMORY_PAGE_NAME, MEMORY_PLUGIN_NAME,
-  MEMORY_PLUGIN_VIEW_HASH, PENDING_MAP_INTENT_KEY, buildCottageDashboardUrl,
+  MEMORY_PLUGIN_VIEW_HASH, PENDING_MAP_INTENT_KEY, appendQueryToHashUrl,
+  buildCottageDashboardUrl, buildCottageDeepLinkQuery,
   buildMemoryDashboardUrl, buildMemoryGalaxyQuery, buildMemoryGalaxyQueryObject, clearPendingMapIntent,
   computeDreamCardLayoutMetrics, consumePendingMapIntent, openCottageQuickJumpPopover, openQuickJumpPopover,
   parseMapDeepLink, playThemeCrossfadeVeil, readPendingMapIntent, readPluginViewContextQuery,
@@ -103,24 +105,45 @@ export function isCottageReturnVisible(state = {}, { win = typeof window !== "un
   return Boolean(win?.AstrBotPluginView || (win && win.parent && win.parent !== win) || state?.companion_connected);
 }
 
-export function buildNavigateCottagePayload(state = {}) {
+export function buildNavigateCottagePayload(state = {}, { section = "", focus = "", ext = "" } = {}) {
   const snap = state?.scene_snapshot || {};
-  return {
+  const payload = {
     type: "companion:navigate-cottage",
     source: "map_companion",
     space_id: String(state?.activeIndoorSpaceId || snap.indoor_space_id || "").trim(),
     place_id: String(state?.selectedPlaceId || snap.place_id || "").trim(),
   };
+  const deepQuery = buildCottageDeepLinkQuery({ section, focus, ext });
+  if (deepQuery.section) payload.section = deepQuery.section;
+  if (deepQuery.focus) payload.focus = deepQuery.focus;
+  if (deepQuery.ext) payload.ext = deepQuery.ext;
+  return payload;
 }
 
 export function navigateToCottage(
   state = {},
-  { win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null, onToast = null, ackTimeoutMs = 650 } = {}
+  {
+    win = typeof window !== "undefined" ? window : null,
+    doc = typeof document !== "undefined" ? document : null,
+    onToast = null,
+    ackTimeoutMs = 650,
+    section = "",
+    focus = "",
+    ext = "",
+  } = {}
 ) {
-  const payload = buildNavigateCottagePayload(state);
-  const fullUrl = buildCottageDashboardUrl(state, { win, doc });
+  const deepQuery = buildCottageDeepLinkQuery({ section, focus, ext });
+  const hasDeep = Object.keys(deepQuery).length > 0;
+  const payload = buildNavigateCottagePayload(state, deepQuery);
+  const hashUrl = hasDeep ? appendQueryToHashUrl(COTTAGE_PLUGIN_VIEW_HASH, deepQuery) : COTTAGE_PLUGIN_VIEW_HASH;
+  const fullUrl = buildCottageDashboardUrl(state, { win, doc, ...deepQuery });
   return dispatchThreeContextNavigation({
-    pluginName: COTTAGE_PLUGIN_NAME, pageName: COTTAGE_PAGE_NAME, hashUrl: COTTAGE_PLUGIN_VIEW_HASH, fullUrl, payload,
+    pluginName: COTTAGE_PLUGIN_NAME,
+    pageName: COTTAGE_PAGE_NAME,
+    hashUrl,
+    fullUrl,
+    queryParams: hasDeep ? deepQuery : null,
+    payload,
     ackTypes: ["companion:navigate-cottage-ack", "cottage:navigate-ack"],
     state, win, doc, onToast, ackTimeoutMs,
     popoverMeta: { id: "mc-cottage-jump-popover", title: "🏡 前往陪伴小屋", ariaLabel: "前往陪伴小屋快捷入口", inputLabel: "陪伴小屋地址", copiedToast: "已复制陪伴小屋直达地址" },

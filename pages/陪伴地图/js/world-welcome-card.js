@@ -328,7 +328,11 @@ export class WorldWelcomeCardController {
         linkageBox.innerHTML = `<span class="mc-badge mc-badge-ok">标准陪伴联动已就绪（${granted}/${total}）</span><span>人设、头像、心情、日程与记忆已自动打通，直接出发吧！</span>`;
         if (linkageBtn) linkageBtn.hidden = true;
       } else {
-        linkageBox.innerHTML = `<span class="mc-badge mc-badge-warn">已发现陪伴主插件（当前 ${granted}/${total} 项联动）</span><span>点击下方按钮即可检查缺失的 12 项标准陪伴联动，并直达陪伴小屋授权面板一键确认。</span>`;
+        const isPendingAuth = String(diag.status || "").toLowerCase() === "pending_authorization" || granted === 0;
+        const guideTip = isPendingAuth
+          ? `<details class="mc-auth-guide-details mc-welcome-auth-guide"><summary class="mc-auth-guide-summary">📖 30 秒开启陪伴授权</summary><ol class="mc-auth-guide-steps"><li>若官方 7.6.x 小屋「行动」页顶部无配置范围下拉框，先在「感知/决策」页切换到具体私聊窗口；</li><li>返回「能力配置 → 行动 → 外部插件授权」，选中「陪伴地图」；</li><li>点「勾选推荐同频」并「保存授权」，回地图即自动生效。</li></ol></details>`
+          : "";
+        linkageBox.innerHTML = `<span class="mc-badge mc-badge-warn">已发现陪伴主插件（当前 ${granted}/${total} 项联动）</span><span>点击下方按钮即可检查缺失的 10 项标准陪伴联动，并直达陪伴小屋授权面板一键确认。</span>${guideTip}`;
         if (linkageBtn) linkageBtn.hidden = false;
       }
     }

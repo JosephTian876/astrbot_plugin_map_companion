@@ -12,6 +12,108 @@ function esc(str) {
   return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+export function normalizeSecretInput(raw) {
+  let s = String(raw ?? "").trim();
+  if (/^bearer\s+/i.test(s)) s = s.replace(/^bearer\s+/i, "").trim();
+  return s;
+}
+
+export function isBareOpenAiBaseUrl(rawUrl) {
+  const s = String(rawUrl ?? "").trim();
+  if (!/^https?:\/\/[^/?#]+\/?$/i.test(s)) return false;
+  try {
+    const u = new URL(s);
+    return (u.protocol === "http:" || u.protocol === "https:") && (!u.pathname || u.pathname === "/");
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * 同步独立生图密钥的四态视觉胶囊、本地草稿显隐眼、显式清除开关与非破坏式 URL 提示。
+ * 四态：未配置 / ✓ 已保存 · sk-••••xxxx / ● 待保存新密钥 · 点击保存生效 / ⚠ 保存后清除
+ */
+export function syncCustomImageSecretUi(config = {}, { readOnly = false } = {}) {
+  if (typeof document === "undefined") return null;
+  const keyInput = document.getElementById("settings-custom-image-key");
+  const urlInput = document.getElementById("settings-custom-image-url");
+  const pill = document.getElementById("settings-custom-image-key-pill");
+  const eyeBtn = document.getElementById("btn-toggle-custom-image-key-vis");
+  const clearWrap = document.getElementById("settings-clear-custom-image-key-wrap");
+  const clearCheck = document.getElementById("settings-clear-custom-image-key");
+  const v1Hint = document.getElementById("settings-custom-image-url-v1-hint");
+  const changeHint = document.getElementById("settings-custom-image-url-change-hint");
+
+  const keySet = Boolean(
+    config?.custom_image_api_key_set ??
+      (config?.custom_image_api_configured && !config?.custom_image_api_key_cleared)
+  );
+  const keyHint = String(config?.custom_image_api_key_hint || "").trim();
+  if (clearWrap) clearWrap.hidden = !keySet;
+  if (clearCheck && !keySet) clearCheck.checked = false;
+  const clearChecked = Boolean(keySet && clearCheck?.checked);
+  const draftVal = normalizeSecretInput(keyInput?.value || "");
+
+  let stateKey = "empty";
+  if (clearChecked) {
+    stateKey = "clearing";
+  } else if (draftVal) {
+    stateKey = "draft";
+  } else if (keySet) {
+    stateKey = "saved";
+  }
+
+  if (pill) {
+    if (stateKey === "clearing") {
+      pill.textContent = "⚠ 保存后清除";
+      pill.className = "mc-secret-pill is-warn";
+    } else if (stateKey === "draft") {
+      pill.textContent = "● 待保存新密钥 · 点击保存生效";
+      pill.className = "mc-secret-pill is-draft";
+    } else if (stateKey === "saved") {
+      pill.textContent = keyHint ? `✓ 已保存 · ${keyHint}` : "✓ 已保存";
+      pill.className = "mc-secret-pill is-saved";
+    } else {
+      pill.textContent = "未配置";
+      pill.className = "mc-secret-pill is-empty";
+    }
+    pill.dataset.secretState = stateKey;
+  }
+
+  if (keyInput) {
+    keyInput.placeholder =
+      stateKey === "clearing"
+        ? "已勾选清除；取消勾选可重新输入新密钥"
+        : keySet
+          ? "已保存密钥，留空保持不变；输入新密钥以替换"
+          : "未配置；粘贴 API Key 后点击保存";
+    if (!readOnly) keyInput.disabled = clearChecked;
+    if (!draftVal || clearChecked) {
+      if (keyInput.type !== "password") keyInput.type = "password";
+    }
+  }
+
+  if (eyeBtn) {
+    const showEye = Boolean(draftVal && !clearChecked && !readOnly);
+    eyeBtn.hidden = !showEye;
+    const revealed = showEye && keyInput?.type === "text";
+    eyeBtn.setAttribute("aria-pressed", String(revealed));
+    eyeBtn.textContent = revealed ? "🙈" : "👁";
+  }
+
+  const currentUrl = String(urlInput?.value ?? config?.custom_image_api_url ?? "").trim();
+  if (v1Hint) {
+    v1Hint.hidden = !isBareOpenAiBaseUrl(currentUrl);
+  }
+  if (changeHint) {
+    const savedUrl = String(config?.custom_image_api_url || "").trim().replace(/\/+$/, "");
+    const nextUrl = currentUrl.replace(/\/+$/, "");
+    changeHint.hidden = !(keySet && !clearChecked && !draftVal && savedUrl && nextUrl && nextUrl !== savedUrl);
+  }
+
+  return { stateKey, keySet, keyHint, clearChecked, hasDraft: Boolean(draftVal) };
+}
+
 export function renderSettingsFormValues(ui, state, { forceForm = false } = {}) {
   if (!state || typeof document === "undefined") return;
   if (!document.getElementById("modal-settings")) return;
@@ -48,6 +150,7 @@ export function renderSettingsFormValues(ui, state, { forceForm = false } = {}) 
     setVal("settings-avatar-url", cfg.character_avatar_url ?? state.avatar?.custom_url ?? "");
     setVal("settings-custom-image-url", cfg.custom_image_api_url || "");
     setVal("settings-custom-image-model", cfg.custom_image_model || "");
+    syncCustomImageSecretUi(cfg, { readOnly: state.scope !== "private" });
   }
 
   const brandCustom = Boolean(state.brand_icon?.custom);

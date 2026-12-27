@@ -172,17 +172,16 @@ def _make_cep_v2_harness(tmp_path: Path, *, initial_caps: list[str] | None = Non
     return svc, bridge, avatar_bridge, grant_state, subscribed, rid, world
 
 
-def test_derive_linkage_diagnostics_four_states_and_five_defaults() -> None:
+def test_derive_linkage_diagnostics_four_states_and_four_core_defaults() -> None:
     st_stand, d_stand = derive_linkage_diagnostics(companion_connected=False, bridge_tier="standalone")
     assert st_stand == "standalone"
-    assert d_stand["total_default_count"] == 5
+    assert d_stand["total_default_count"] == 4
     assert d_stand["granted_count"] == 0
     assert [c["key"] for c in d_stand["capabilities"]] == [
         "role_identity.read",
         "role_context.read",
         "external_state.write",
         "room_state.sync",
-        "device_context.read",
     ]
 
     st_pend, d_pend = derive_linkage_diagnostics(
@@ -193,7 +192,7 @@ def test_derive_linkage_diagnostics_four_states_and_five_defaults() -> None:
     assert st_pend == "pending_authorization"
     assert d_pend["authorized"] is False
     assert d_pend["granted_count"] == 0
-    assert len(d_pend["missing_default_capabilities"]) == 5
+    assert len(d_pend["missing_default_capabilities"]) == 4
 
     st_part, d_part = derive_linkage_diagnostics(
         companion_connected=True,
@@ -201,15 +200,16 @@ def test_derive_linkage_diagnostics_four_states_and_five_defaults() -> None:
         companion_permissions={
             "bound": True,
             "reason": "",
-            "granted": ["role_identity.read", "role_context.read", "external_state.write", "room_state.sync"],
-            "pending": ["device_context.read"],
+            "granted": ["role_identity.read", "role_context.read", "external_state.write"],
+            "pending": ["room_state.sync"],
         },
     )
     assert st_part == "partial"
     assert d_part["authorized"] is True
-    assert d_part["granted_count"] == 4
-    assert d_part["missing_default_capabilities"] == ["device_context.read"]
+    assert d_part["granted_count"] == 3
+    assert d_part["missing_default_capabilities"] == ["room_state.sync"]
 
+    # Pure-QQ user clicking Cottage's 4-item recommended preset (WITHOUT mobile device_context.read) gets full!
     st_full, d_full = derive_linkage_diagnostics(
         companion_connected=True,
         bridge_tier="cep_v2",
@@ -217,12 +217,12 @@ def test_derive_linkage_diagnostics_four_states_and_five_defaults() -> None:
             "bound": True,
             "reason": "",
             "granted": sorted(DEFAULT_SYNC_CAPABILITIES),
-            "pending": [],
+            "pending": ["device_context.read"],
         },
     )
     assert st_full == "full"
     assert d_full["authorized"] is True
-    assert d_full["granted_count"] == 5
+    assert d_full["granted_count"] == 4
     assert d_full["missing_default_capabilities"] == []
     assert all(item["granted"] and item["status"] == "granted" for item in d_full["capabilities"])
 
@@ -290,7 +290,7 @@ async def test_permissions_changed_event_hot_heals_avatar_schedule_and_sse_in_1s
         # Verify schedule was committed and linkage_status is now full!
         state1 = await svc.get_state()
         assert state1["linkage_status"] == "full"
-        assert state1["linkage_diagnostics"]["granted_count"] == 5
+        assert state1["linkage_diagnostics"]["granted_count"] == 4
         assert bridge.is_authorized is True
         itin = svc.get_itinerary(role_id=rid, world_id=world.world_id)
         assert any(leg.get("title") == "被炉听黑胶与闲聊放松" for leg in itin["legs"])

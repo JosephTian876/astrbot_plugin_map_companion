@@ -26,6 +26,12 @@
 - **全面下放非测试 `async def` 内的同步文件/SQLite/大图读写辅助调用至 `asyncio.to_thread`**：覆盖场景与底图读写（`generation.py` / `backends.py` / `media_jobs.py`）、室内共创上下文解析（`indoor_cobuild.py`）、静态文件元信息探测（`handlers_core.py`）、代理上游解析（`gateway_mount.py`）与相册/收据写入，并在 `terminate()` 中纳入 `_hd_geo_prewarm_task` 取消收尾；
 - **永久 AST 卫兵升级（`tests/test_async_event_loop_hygiene.py`）**：全仓扫描扩展至 `tests/` 并新增动态传递调用图守卫，自动拦截未来任意新增的未下放同步文件/SQLite 辅助调用。
 
+### 5. CEP 陪伴授权新手直达修复 × 4 项核心同频对齐 × 独立生图密钥安全四态体验
+- **修复「前往陪伴小屋调整授权」失效 Bug**：修正 `linkage-diagnostics.js` 中误从 `ecosystem-nav-helpers.js` 导入 `navigateToCottage` 导致的静默 `TypeError`，改为从 `ecosystem-bridge.js` 正常导入并透传深链参数（`section=action&focus=cep-auth&ext=astrbot_plugin_map_companion`，100% 向下兼容官方 `7.6.x` 陪伴小屋）；
+- **核心同频对齐小屋「勾选推荐同频」4 项预设 + 兼容旧宿主 `afterglow.record`**：将 `DEFAULT_SYNC_CAPABILITIES` 对齐为 4 项核心能力（头像、日程天气主题、地图位置回写、室内房间同步），并将 `device_context.read` 与 `afterglow.record` 归类为可选能力——纯 QQ 用户勾选推荐同频即可亮起绿灯 **「已联动小屋」**，官方 `7.6.x` 宿主也不再出现无法消除的假黄灯提醒；
+- **内置「30 秒开启陪伴授权」折叠引导与 README FAQ**：在联动诊断浮卡、首次欢迎卡与 `README.md` 均提供清晰 3 步指引，包含官方 `7.6.x`「行动」页无顶栏下拉框时的临时切换技巧与 `*` 通配路由说明；
+- **独立生图 API Key 安全契约与四态表单交互**：后端脱敏返回 `custom_image_api_key_set` / `custom_image_api_key_hint`（如 `sk-••••xxxx`，群聊严格清零、绝不回传明文），新增服务端 `custom_image_api_key` 与 `amap_security_code` 留空保护、`Bearer ` 前缀自动清洗与显式 `clear_custom_image_api_key` 清除；前端彻底移除修改 URL 时逐字清空密钥输入框的破坏性逻辑，升级为四态胶囊（`未配置` / `✓ 已保存 · sk-••••xxxx` / `● 待保存新密钥` / `⚠ 保存后清除`）、本地草稿显隐眼开关与裸域名 `/v1` 温和提示。
+
 ---
 
 ## v1.3.1 — AstrBot Cloud 异步规范全量合规 × CEP v2 场景绘景与 `:6185` 外框画作持久自愈 × 局部设备同步防误吊销 × 防强缓存脑裂与全端 HUD 精修

@@ -47,7 +47,6 @@ DEFAULT_SYNC_CAPABILITIES: tuple[str, ...] = (
     "role_context.read",
     "external_state.write",
     "room_state.sync",
-    "device_context.read",
 )
 
 DEFAULT_SYNC_CAPABILITY_SPECS: tuple[tuple[str, str, str], ...] = (
@@ -55,10 +54,12 @@ DEFAULT_SYNC_CAPABILITY_SPECS: tuple[tuple[str, str, str], ...] = (
     ("role_context.read", "日程、天气与主题", "同步今日日程、当前活动、实况天气与小屋主题"),
     ("external_state.write", "地图位置回写", "将地图所在地点与房间同步回陪伴小屋对话上下文"),
     ("room_state.sync", "室内房间同步", "与陪伴小屋双向同步室内房间布局与风格"),
-    ("device_context.read", "手机定位共鸣", "读取手机端位置与近况以计算实时距离与同频弧线"),
 )
 
-# Extended CEP v2 capabilities (previously hidden behind "5/5 full") grouped by tier.
+# Extended CEP v2 capabilities grouped by tier:
+# - ``standard``: core interactive linkage available across both official 7.6.x & newer Cottage UIs
+# - ``optional``: optional mobile GPS or host-version-dependent capabilities (never nag pure-QQ / legacy hosts)
+# - ``autonomous``: proactive/delivery capabilities
 # Tuple format: (capability_key, tier, zh_label, zh_description)
 EXTENDED_LINKAGE_CAPABILITY_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("scene_chat.reply", "standard", "点哪聊哪 · 人设轻语", "在地图或室内点击地点时以伙伴真实人设轻声回复"),
@@ -67,7 +68,8 @@ EXTENDED_LINKAGE_CAPABILITY_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("artifacts.read", "standard", "自拍自动钉图", "将陪伴日常自拍与生活照自动钉入对应地点照片墙"),
     ("album.write", "standard", "场景画作同步相册", "将地图绘制的此刻场景画同步存入陪伴小屋图库"),
     ("role_activities.read", "standard", "伴随活动同频", "同步「一起看 / 玩游戏 / 直播」等实时活动状态，避免时空割裂"),
-    ("afterglow.record", "standard", "旅途余韵回响", "抵达新地点或结束出行后向对话上下文写入自然旅途余韵"),
+    ("device_context.read", "optional", "手机定位共鸣（移动端可选）", "连接手机端后读取位置与近况以计算实时距离与同频弧线；纯 QQ 用户无需开启"),
+    ("afterglow.record", "optional", "旅途余韵回响（宿主可选）", "抵达新地点或结束出行后写入自然旅途余韵；部分旧版小屋暂未露出该开关，不影响基础与标准联动"),
     ("scene_chat.deliver", "autonomous", "轻语同步私聊", "将地图内「点哪聊哪」的互动轻语同步投递回私聊窗口"),
     ("proactive.signal", "autonomous", "旅途主动分享信号", "允许伙伴在抵达新地点时通过主插件主动节奏发起分享"),
     ("media_moment.submit", "autonomous", "到站留影自主分享", "允许伙伴在遵守频率上限的前提下将风景留影分享给你"),
@@ -84,20 +86,20 @@ FULL_LINKAGE_CAPABILITIES: tuple[str, ...] = DEFAULT_SYNC_CAPABILITIES + tuple(
 LINKAGE_PRESETS: dict[str, dict[str, Any]] = {
     "basic": {
         "id": "basic",
-        "label": "基础只读同步（5 项）",
-        "description": "同步头像、今日日程、实况天气、小屋主题、室内房间与手机定位共鸣。",
+        "label": "基础只读同步（4 项 · 同小屋推荐同频）",
+        "description": "与陪伴小屋「勾选推荐同频」完全对齐：同步头像、今日日程、实况天气、小屋主题与室内房间。",
         "capabilities": list(DEFAULT_SYNC_CAPABILITIES),
     },
     "standard": {
         "id": "standard",
-        "label": "标准陪伴联动（12 项 · 推荐）",
-        "description": "在基础同步上解锁「点哪聊哪」、双向记忆里程碑、复用小屋画图、自拍钉图、活动同频与旅途余韵。",
+        "label": "标准陪伴联动（10 项 · 推荐）",
+        "description": "在基础同频上解锁「点哪聊哪」、双向记忆里程碑、复用小屋画图、自拍钉图与活动同频（纯 QQ 与官方 7.6.x 均可一键满格）。",
         "capabilities": list(STANDARD_LINKAGE_CAPABILITIES),
     },
     "full": {
         "id": "full",
-        "label": "完整自主旅途分享（16 项）",
-        "description": "包含全部标准联动能力，并允许轻语同步私聊及到站自主留影分享。",
+        "label": "完整自主旅途与移动定位（16 项）",
+        "description": "包含全部标准联动能力，并按需开启手机定位共鸣、旅途余韵回响、轻语同步私聊与到站自主留影分享。",
         "capabilities": list(FULL_LINKAGE_CAPABILITIES),
     },
 }
@@ -147,6 +149,7 @@ def _build_extended_capability_items(
         out.append({
             "key": key,
             "tier": tier,
+            "optional": tier == "optional",
             "label": label,
             "description": desc,
             "granted": ok_cap,
@@ -236,6 +239,10 @@ def derive_linkage_diagnostics(
         reason = str(perms.get("reason") or "").strip()
         granted_set = {str(c).strip() for c in (perms.get("granted") or ()) if str(c).strip()}
         unavailable_set = {str(c).strip() for c in (perms.get("unavailable") or ()) if str(c).strip()}
+        available_raw = perms.get("available")
+        if available_raw:
+            available_set = {str(c).strip() for c in available_raw if str(c).strip()}
+            unavailable_set |= (set(FULL_LINKAGE_CAPABILITIES) - available_set - granted_set)
         items = []
         missing_defaults: list[str] = []
         offered_defaults = 0
@@ -295,13 +302,15 @@ def derive_linkage_diagnostics(
         host_capability_gaps: list[dict[str, str]] = []
         for it in (*items, *ext_items):
             if it["status"] == "unavailable":
+                if it.get("optional"):
+                    continue
                 host_capability_gaps.append({
                     "key": it["key"],
                     "label": it["label"],
                     "kind": "host_unavailable",
                     "hint": f"宿主插件当前未开放「{it['label']}」({it['key']}) 能力，升级陪伴主插件即可启用。",
                 })
-            elif it["key"] in ("afterglow.record", "album.write", "proactive.signal") and it["status"] == "pending":
+            elif it["key"] in ("album.write", "proactive.signal") and it["status"] == "pending":
                 host_capability_gaps.append({
                     "key": it["key"],
                     "label": it["label"],

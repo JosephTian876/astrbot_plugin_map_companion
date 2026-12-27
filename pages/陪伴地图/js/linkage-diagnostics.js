@@ -31,16 +31,31 @@ const AVATAR_SOURCE_DETAIL_ZH = Object.freeze({
   reference_asset: "角色参考立绘",
 });
 
-export async function openCottageAuthAction(app, store) {
+export async function openCottageAuthAction(app, store, { navigateToCottageFn = null, win = undefined, doc = undefined } = {}) {
+  const targetWin = win !== undefined ? win : (typeof window !== "undefined" ? window : null);
+  const targetDoc = doc !== undefined ? doc : (typeof document !== "undefined" ? document : null);
   try {
-    const { navigateToCottage } = await import("./ecosystem-nav-helpers.js?v=1.3.2");
-    navigateToCottage(store.state, {
-      win: typeof window !== "undefined" ? window : null,
+    const navFn = typeof navigateToCottageFn === "function"
+      ? navigateToCottageFn
+      : (await import("./ecosystem-bridge.js?v=1.3.2")).navigateToCottage;
+    if (typeof navFn !== "function") throw new Error("navigateToCottage_unavailable");
+    const result = navFn(store?.state || {}, {
+      win: targetWin,
+      doc: targetDoc,
       onToast: (m, t, d) => app?.ui?.toast?.(m, t, d),
+      section: "action",
+      focus: "cep-auth",
+      ext: "astrbot_plugin_map_companion",
     });
-    app?.ui?.toast?.("请在陪伴小屋「行动 → 外部插件授权」确认勾选头像、日程与天气权限。", "info", 4200);
+    app?.ui?.toast?.(
+      "正在前往陪伴小屋「行动 → 外部插件授权」；若官方 7.6.x 版「行动」页顶栏无窗口下拉框，先在「感知/决策」页选好具体私聊窗口再切回「行动」即可。",
+      "info",
+      5200
+    );
+    return result;
   } catch (_) {
-    app?.ui?.toast?.("请打开陪伴小屋「行动 → 外部插件授权」调整同步权限。", "info", 3800);
+    app?.ui?.toast?.("请打开陪伴小屋「行动 → 外部插件授权」为「陪伴地图」开启同步权限。", "info", 4200);
+    return null;
   }
 }
 
@@ -190,7 +205,8 @@ export function resolveLinkageDiagnostics(state = {}) {
     {
       id: "device_location",
       capKey: "device_context.read",
-      label: "手机定位",
+      label: "手机定位（可选）",
+      optional: true,
       ok: Boolean(connected && deviceGranted),
       detail: isGroup
         ? "群聊模式自动隐匿私密定位"
@@ -200,7 +216,7 @@ export function resolveLinkageDiagnostics(state = {}) {
             ? s.user_live_context?.available
               ? "已接收手机实时坐标"
               : "已授权接收手机定位"
-            : "未开启手机定位读取",
+            : "手机端可选（纯 QQ 无需开启）",
     },
   ];
 
@@ -212,7 +228,7 @@ export function resolveLinkageDiagnostics(state = {}) {
     } else if (explicitModel) {
       const defaultKeys = Array.isArray(diag?.default_capabilities) && diag.default_capabilities.length
         ? diag.default_capabilities
-        : ["role_identity.read", "role_context.read", "external_state.write", "room_state.sync", "device_context.read"];
+        : ["role_identity.read", "role_context.read", "external_state.write", "room_state.sync"];
       const grantedCount = defaultKeys.filter((k) => grantedSet.has(k)).length;
       const explicitlyUnauthorized =
         diag?.authorized === false ||
@@ -266,7 +282,8 @@ export function resolveLinkageDiagnostics(state = {}) {
     ["artifacts.read", "standard", "自拍自动钉图", "将陪伴日常自拍自动钉入地点照片墙"],
     ["album.write", "standard", "画作同步相册", "将地图场景画存入陪伴小屋图库"],
     ["role_activities.read", "standard", "伴随活动同频", "同步一起看/游戏/直播等活动，避免时空割裂"],
-    ["afterglow.record", "standard", "旅途余韵回响", "抵达地标后写入对话余韵，聊天自然回味"],
+    ["device_context.read", "optional", "手机定位共鸣（移动端可选）", "连接手机端后同步实时坐标与距离弧线；纯 QQ 无需开启"],
+    ["afterglow.record", "optional", "旅途余韵回响（宿主可选）", "抵达地标后写入对话余韵；旧版小屋暂未露出该开关，不影响正常联动"],
     ["scene_chat.deliver", "autonomous", "轻语同步私聊", "把地图轻语同步投递回私聊窗口"],
     ["proactive.signal", "autonomous", "主动分享信号", "抵达新地点时通过主插件主动节奏发起分享"],
     ["media_moment.submit", "autonomous", "到站自主留影", "遵守频率限制把旅途风景留影分享给你"],
@@ -277,14 +294,17 @@ export function resolveLinkageDiagnostics(state = {}) {
         id: c.key,
         capKey: c.key,
         tier: c.tier || "standard",
+        optional: Boolean(c.optional || c.tier === "optional"),
         label: c.label || c.key,
         ok: Boolean(connected && c.granted),
         status: c.status || (connected && c.granted ? "granted" : connected ? "pending" : "unavailable"),
         detail: c.granted
           ? "已开启"
           : c.status === "unavailable"
-            ? "当前宿主版本暂未开放"
-            : c.description || "未授权（需在陪伴小屋开启）",
+            ? "当前宿主版本暂未开放（不影响使用）"
+            : c.tier === "optional" || c.optional
+              ? (c.key === "afterglow.record" ? "可选 · 旧版小屋未露出时自动跳过" : "移动端可选（纯 QQ 无需开启）")
+              : c.description || "未授权（需在陪伴小屋开启）",
       }))
     : defaultExtendedDefs.map(([key, tier, label, desc]) => {
         const granted = Boolean(connected && (explicitModel ? grantedSet.has(key) : false));
@@ -292,6 +312,7 @@ export function resolveLinkageDiagnostics(state = {}) {
           id: key,
           capKey: key,
           tier,
+          optional: tier === "optional",
           label,
           ok: granted,
           status: !connected ? "unavailable" : granted ? "granted" : "pending",
@@ -326,11 +347,12 @@ export function resolveLinkageDiagnostics(state = {}) {
               ? "standard"
               : "full"
   );
+  const coreItems = items.filter((i) => !i.optional);
   const hasUnunlockedStandard = Boolean(connected && status === "full" && explicitModel && missingStandardItems.length > 0);
   const effectiveSummary = multiTargetHint
     ? multiTargetHint
     : hasUnunlockedStandard
-      ? `基础 5 项已同频，但「点哪聊哪 / 双向记忆 / 复用画图」等 ${missingStandardItems.length} 项进阶联动尚未授权；点击下方「标准陪伴联动」一键解锁。`
+      ? `基础 4 项已同频，但「点哪聊哪 / 双向记忆 / 复用画图」等 ${missingStandardItems.length} 项进阶联动尚未授权；点击下方「标准陪伴联动」一键解锁。`
       : chosen.summary;
   const effectiveBadgeLabel = hasUnunlockedStandard ? "基础已联动" : chosen.badgeLabel;
 
@@ -351,6 +373,8 @@ export function resolveLinkageDiagnostics(state = {}) {
     hostCapabilityGaps: Array.isArray(diag?.host_capability_gaps) ? diag.host_capability_gaps : [],
     missingStandardCount: missingStandardItems.length,
     missingAutonomousCount: missingAutonomousItems.length,
+    coreGrantedCount: coreItems.filter((i) => i.ok).length,
+    coreTotalCount: coreItems.length,
     grantedItemsCount: items.filter((i) => i.ok).length,
     totalItemsCount: items.length,
     allGrantedCount,
@@ -673,7 +697,7 @@ export function openLinkageDiagnosticPopover(
     const rowsHtml = diag.items
       .map(
         (it) => `
-          <div class="mc-lp-item ${it.ok ? "is-ok" : "is-off"}" data-linkage-item="${esc(it.id)}">
+          <div class="mc-lp-item ${it.ok ? "is-ok" : it.optional ? "is-optional" : "is-off"}" data-linkage-item="${esc(it.id)}">
             <span class="mc-lp-dot" aria-hidden="true"></span>
             <span class="mc-lp-label">${esc(it.label)}</span>
             <span class="mc-lp-detail" title="${esc(it.detail)}">${esc(it.detail)}</span>
@@ -681,12 +705,14 @@ export function openLinkageDiagnosticPopover(
         `
       )
       .join("");
-    const extList = Array.isArray(diag.extendedItems) ? diag.extendedItems : [];
+    const extList = Array.isArray(diag.extendedItems)
+      ? diag.extendedItems.filter((it) => it && it.capKey !== "device_context.read")
+      : [];
     const extGranted = extList.filter((it) => it.ok).length;
     const extRowsHtml = extList
       .map(
         (it) => `
-          <div class="mc-lp-item ${it.ok ? "is-ok" : "is-off"}" data-linkage-ext-item="${esc(it.id)}">
+          <div class="mc-lp-item ${it.ok ? "is-ok" : (it.optional || it.status === "unavailable") ? "is-optional" : "is-off"}" data-linkage-ext-item="${esc(it.id)}">
             <span class="mc-lp-dot" aria-hidden="true"></span>
             <span class="mc-lp-label">${esc(it.label)}</span>
             <span class="mc-lp-detail" title="${esc(it.detail)}">${esc(it.detail)}</span>
@@ -694,6 +720,17 @@ export function openLinkageDiagnosticPopover(
         `
       )
       .join("");
+    const showAuthGuide = diag.connected && (diag.status === "pending_authorization" || diag.status === "partial");
+    const authGuideHtml = showAuthGuide
+      ? `<details class="mc-auth-guide-details" id="mc-linkage-auth-guide"${diag.status === "pending_authorization" ? " open" : ""}>
+           <summary class="mc-auth-guide-summary">📖 30 秒开启陪伴授权（含官方 7.6.x 小技巧）</summary>
+           <ol class="mc-auth-guide-steps">
+             <li>打开陪伴小屋：若「行动」页顶部看不到「配置范围」下拉框（官方 7.6.x 常见），先点左侧 <strong>「感知」或「决策」</strong>，在顶部把配置范围从「角色通用默认」切换为你的具体 <strong>私聊窗口</strong>（通配路由 <code>*</code> 不可授权）。</li>
+             <li>切回左侧 <strong>「能力配置 → 行动 → 外部插件授权」</strong>，在「选择扩展」中点选 <strong>「陪伴地图」</strong>。</li>
+             <li>点击 <strong>「勾选推荐同频」</strong>（纯 QQ 勾选基础 4 项即可绿灯联动；用手机端定位再按需勾选手机定位），最后点 <strong>「保存授权」</strong>，回地图即自动生效。</li>
+           </ol>
+         </details>`
+      : "";
     const showPresetBtn = diag.connected && (diag.status !== "full" || diag.missingStandardCount > 0);
     pop.innerHTML = `
       <div class="mc-lp-head">
@@ -702,15 +739,16 @@ export function openLinkageDiagnosticPopover(
             <span class="mc-lp-pill-dot" aria-hidden="true"></span>
             ${esc(diag.badgeLabel)}
           </span>
-          <span class="mc-lp-count">基础 ${diag.grantedItemsCount}/${diag.totalItemsCount} · 进阶 ${extGranted}/${extList.length}</span>
+          <span class="mc-lp-count">核心 ${diag.coreGrantedCount}/${diag.coreTotalCount} · 进阶 ${extGranted}/${extList.length}</span>
         </div>
         <button type="button" class="mc-lp-close" aria-label="关闭诊断">✕</button>
       </div>
       <p class="mc-lp-summary">${esc(diag.summary)}</p>
+      ${authGuideHtml}
       <div class="mc-lp-list">${rowsHtml}</div>
       ${
         extList.length
-          ? `<details class="mc-lp-ext-group"${diag.missingStandardCount > 0 ? " open" : ""}>
+          ? `<details class="mc-lp-ext-group"${diag.missingStandardCount > 0 && diag.status !== "pending_authorization" ? " open" : ""}>
                <summary class="mc-lp-ext-summary">进阶与自主联动能力（${extGranted}/${extList.length} 已授权）</summary>
                <div class="mc-lp-list mc-lp-ext-list">${extRowsHtml}</div>
              </details>`

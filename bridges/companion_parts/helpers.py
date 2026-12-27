@@ -88,7 +88,6 @@ DEFAULT_SYNC_CAPABILITIES: frozenset[str] = frozenset(
         "role_context.read",
         "external_state.write",
         "room_state.sync",
-        "device_context.read",
     }
 )
 ROOM_SYNC_ORIGINS: frozenset[str] = frozenset({"map_companion", "private_companion"})

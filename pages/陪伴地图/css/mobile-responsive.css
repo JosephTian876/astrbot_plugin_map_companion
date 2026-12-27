@@ -431,12 +431,29 @@
 :root.mc-mobile-ui #modal-settings .mc-btn-xs,
 :root.mc-mobile-ui .mc-settings-modal .mc-btn-sm,
 :root.mc-mobile-ui #btn-replay-onboarding-tour,
+:root.mc-mobile-ui #btn-toggle-custom-image-key-vis,
+:root.mc-mobile-ui .mc-secret-clear-wrap,
+:root.mc-mobile-ui .mc-auth-guide-summary,
+:root.mc-mobile-ui #mc-linkage-popover .mc-btn-sm,
+:root.mc-mobile-ui #mc-linkage-popover .mc-lp-close,
 :root[data-embed="android"] #modal-settings .mc-btn-sm,
 :root[data-embed="android"] #modal-settings .mc-btn-xs,
 :root[data-embed="android"] .mc-settings-modal .mc-btn-sm,
-:root[data-embed="android"] #btn-replay-onboarding-tour {
+:root[data-embed="android"] #btn-replay-onboarding-tour,
+:root[data-embed="android"] #btn-toggle-custom-image-key-vis,
+:root[data-embed="android"] .mc-secret-clear-wrap,
+:root[data-embed="android"] .mc-auth-guide-summary,
+:root[data-embed="android"] #mc-linkage-popover .mc-btn-sm,
+:root[data-embed="android"] #mc-linkage-popover .mc-lp-close {
   min-height: 44px;
   height: auto;
+}
+
+:root.mc-mobile-ui #btn-toggle-custom-image-key-vis,
+:root.mc-mobile-ui #mc-linkage-popover .mc-lp-close,
+:root[data-embed="android"] #btn-toggle-custom-image-key-vis,
+:root[data-embed="android"] #mc-linkage-popover .mc-lp-close {
+  min-width: 44px;
 }
 
 :root.mc-mobile-ui .mc-gs-chip,

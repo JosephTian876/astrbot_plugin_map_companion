@@ -1,4 +1,4 @@
-import{a as t}from"./chunk-UWLWW6PI.js?v=1.3.2";var n={};t(n,{SETTINGS_MODAL_MARKUP:()=>e});var e=`    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+import{a as t}from"./chunk-CN3TIQQK.js?v=1.3.2";var n={};t(n,{SETTINGS_MODAL_MARKUP:()=>e});var e=`    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="mc-modal mc-modal-card mc-modal-wide">
         <div class="mc-modal-head mc-modal-header">
           <h2 id="settings-title">\u2699\uFE0F \u5916\u89C2\u4E3B\u9898\u3001\u5730\u56FE\u6A21\u5F0F\u4E0E\u4E2A\u6027\u8BBE\u7F6E</h2>
@@ -347,11 +347,23 @@ import{a as t}from"./chunk-UWLWW6PI.js?v=1.3.2";var n={};t(n,{SETTINGS_MODAL_MAR
               <div class="mc-field">
                 <label class="mc-label" for="settings-custom-image-url">\u751F\u56FE\u670D\u52A1\u63A5\u53E3\u5730\u5740</label>
                 <input type="url" class="mc-input" id="settings-custom-image-url" placeholder="\u4F8B\u5982 https://api.openai.com/v1\uFF08\u7559\u7A7A\u81EA\u52A8\u590D\u7528\u966A\u4F34\u63D2\u4EF6\uFF09" autocomplete="off" />
+                <div class="mc-hint mc-field-inline-hint" id="settings-custom-image-url-v1-hint" hidden>\u{1F4A1} \u63D0\u793A\uFF1A\u591A\u6570 OpenAI \u517C\u5BB9\u751F\u56FE\u63A5\u53E3\u9700\u8981\u4EE5 <code>/v1</code> \u7ED3\u5C3E\uFF08\u5982 <code>https://example.com/v1</code>\uFF09\uFF0C\u82E5\u670D\u52A1\u5546\u65E0\u9700\u8DEF\u5F84\u53EF\u5FFD\u7565\u3002</div>
+                <div class="mc-hint mc-field-inline-hint is-warn" id="settings-custom-image-url-change-hint" hidden>\u26A0\uFE0F \u63A5\u53E3\u5730\u5740\u5DF2\u6539\u52A8\uFF1A\u4E3A\u9632\u65E7\u5BC6\u94A5\u6CC4\u9732\u7ED9\u65B0\u57DF\u540D\uFF0C\u4FDD\u5B58\u65F6\u82E5\u672A\u586B\u5199\u65B0\u5BC6\u94A5\u5C06\u81EA\u52A8\u6E05\u7A7A\u65E7\u5BC6\u94A5\uFF08\u4E0D\u4F1A\u6E05\u7A7A\u4F60\u6B63\u5728\u8F93\u5165\u7684\u5185\u5BB9\uFF09\u3002</div>
               </div>
               <div class="mc-grid-2">
                 <div class="mc-field">
-                  <label class="mc-label" for="settings-custom-image-key">\u751F\u56FE\u670D\u52A1\u5BC6\u94A5\uFF08\u4FEE\u6539\u65F6\u586B\u5199\uFF09</label>
-                  <input type="password" class="mc-input" id="settings-custom-image-key" placeholder="\u7559\u7A7A\u4FDD\u6301\u5F53\u524D\u5BC6\u94A5\u4E0D\u53D8" autocomplete="off" />
+                  <div class="mc-secret-label-row">
+                    <label class="mc-label" for="settings-custom-image-key">\u751F\u56FE\u670D\u52A1\u5BC6\u94A5</label>
+                    <span class="mc-secret-pill is-empty" id="settings-custom-image-key-pill" role="status">\u672A\u914D\u7F6E</span>
+                  </div>
+                  <div class="mc-secret-input-wrap">
+                    <input type="password" class="mc-input" id="settings-custom-image-key" placeholder="\u672A\u914D\u7F6E\uFF1B\u7C98\u8D34 API Key \u540E\u70B9\u51FB\u4FDD\u5B58" autocomplete="new-password" />
+                    <button type="button" class="mc-secret-eye-btn" id="btn-toggle-custom-image-key-vis" aria-label="\u663E\u793A\u6216\u9690\u85CF\u5F53\u524D\u8F93\u5165\u7684\u5BC6\u94A5" aria-pressed="false" title="\u4EC5\u7528\u4E8E\u6838\u5BF9\u672C\u6B21\u8F93\u5165\u7684\u8349\u7A3F\u5BC6\u94A5\uFF0C\u4FDD\u5B58\u540E\u81EA\u52A8\u9690\u85CF" hidden>\u{1F441}</button>
+                  </div>
+                  <label class="mc-secret-clear-wrap" id="settings-clear-custom-image-key-wrap" hidden>
+                    <input type="checkbox" id="settings-clear-custom-image-key" />
+                    <span>\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684\u751F\u56FE\u5BC6\u94A5</span>
+                  </label>
                 </div>
                 <div class="mc-field">
                   <label class="mc-label" for="settings-custom-image-model">\u751F\u56FE\u6A21\u578B\u540D\u79F0</label>

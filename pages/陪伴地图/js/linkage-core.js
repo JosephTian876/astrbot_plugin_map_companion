@@ -46,7 +46,7 @@ export function resolveLinkageStatus(state = {}) {
     else if (explicit) {
       const def = Array.isArray(diag?.default_capabilities) && diag.default_capabilities.length
         ? diag.default_capabilities
-        : ["role_identity.read", "role_context.read", "external_state.write", "room_state.sync", "device_context.read"];
+        : ["role_identity.read", "role_context.read", "external_state.write", "room_state.sync"];
       const n = def.filter((k) => granted.has(k)).length;
       if (diag?.authorized === false || perms?.authorized === false || perms?.bound === false || n === 0) status = "pending_authorization";
       else if (n < def.length) status = "partial";

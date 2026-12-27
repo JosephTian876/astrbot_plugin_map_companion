@@ -209,10 +209,37 @@ export function resolveDashboardBaseUrl(
   return origin || "";
 }
 
+export function buildCottageDeepLinkQuery({ section = "", focus = "", ext = "" } = {}) {
+  const out = {};
+  const sec = String(section || "").trim();
+  const foc = String(focus || "").trim();
+  const extId = String(ext || "").trim();
+  if (sec) out.section = sec;
+  if (foc) out.focus = foc;
+  if (extId) out.ext = extId;
+  return out;
+}
+
+export function appendQueryToHashUrl(url, queryObj = null) {
+  const base = String(url || "").trim();
+  if (!base || !queryObj || typeof queryObj !== "object") return base;
+  const entries = Object.entries(queryObj).filter(([, v]) => String(v || "").trim());
+  if (!entries.length) return base;
+  const params = new URLSearchParams();
+  for (const [k, v] of entries) params.set(k, String(v).trim());
+  const qs = params.toString();
+  if (!qs) return base;
+  const hashIdx = base.indexOf("#");
+  const targetPart = hashIdx >= 0 ? base.slice(hashIdx) : base;
+  const sep = targetPart.includes("?") ? "&" : "?";
+  return `${base}${sep}${qs}`;
+}
+
 export function buildCottageDashboardUrl(
   state = {},
-  { win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null } = {}
+  { win = typeof window !== "undefined" ? window : null, doc = typeof document !== "undefined" ? document : null, section = "", focus = "", ext = "" } = {}
 ) {
+  const deepQuery = buildCottageDeepLinkQuery({ section, focus, ext });
   const rawCfg = String(state?.config?.companion_dashboard_url || state?.companion_dashboard_url || "").trim();
   const parsedCfg = parseHttpUrl(rawCfg);
   if (parsedCfg) {
@@ -223,12 +250,12 @@ export function buildCottageDashboardUrl(
       Boolean(parsedCfg.search) ||
       /\/(?:plugin-view|pages)\//i.test(parsedCfg.pathname || "") ||
       (hasPath && !endsWithSlash);
-    if (isExplicitPluginTarget) return rawCfg;
+    if (isExplicitPluginTarget) return appendQueryToHashUrl(rawCfg, deepQuery);
     const base = `${parsedCfg.origin}${extractDashboardBasePath(parsedCfg)}`;
-    return `${base}${COTTAGE_PLUGIN_VIEW_HASH}`;
+    return appendQueryToHashUrl(`${base}${COTTAGE_PLUGIN_VIEW_HASH}`, deepQuery);
   }
   const base = resolveDashboardBaseUrl(state, { win, doc });
-  return base ? `${base}${COTTAGE_PLUGIN_VIEW_HASH}` : "";
+  return base ? appendQueryToHashUrl(`${base}${COTTAGE_PLUGIN_VIEW_HASH}`, deepQuery) : "";
 }
 
 export function buildMemoryGalaxyQueryObject({ geo_place_id = "", place_name = "", memory_id = "", world_id = "" } = {}) {
@@ -340,14 +367,16 @@ export function dispatchThreeContextNavigation({
     const ch = win?.CompanionAndroidChannel || null;
     if (ch && typeof ch.postMessage === "function") {
       try {
-        ch.postMessage(
-          JSON.stringify({
-            action: "navigate_to_cottage",
-            type: "navigate_to_cottage",
-            space_id: payload?.space_id || "",
-            place_id: payload?.place_id || "",
-          })
-        );
+        const androidMsg = {
+          action: "navigate_to_cottage",
+          type: "navigate_to_cottage",
+          space_id: payload?.space_id || "",
+          place_id: payload?.place_id || "",
+        };
+        if (payload?.section) androidMsg.section = payload.section;
+        if (payload?.focus) androidMsg.focus = payload.focus;
+        if (payload?.ext) androidMsg.ext = payload.ext;
+        ch.postMessage(JSON.stringify(androidMsg));
         return { dispatched: true, navigated: true, standalone: false, context: "android_channel", url: hashUrl, payload };
       } catch (_) {}
     }

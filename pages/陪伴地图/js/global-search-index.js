@@ -259,8 +259,15 @@ export const SETTINGS_SEARCH_REGISTRY = Object.freeze([
     id: "setting:custom_image_key",
     targetId: "settings-custom-image-key",
     title: "AI 精绘生图服务密钥",
-    subtitle: "配置独立生图服务密钥（留空保持不变）",
+    subtitle: "配置独立生图服务密钥（留空保持不变，支持脱敏状态与显式清除）",
     keywords: ["生图密钥", "接口密钥", "api密钥", "key"],
+  },
+  {
+    id: "setting:clear_custom_image_key",
+    targetId: "settings-clear-custom-image-key",
+    title: "清除已保存的生图密钥",
+    subtitle: "勾选后保存将清除本地已存储的独立生图 API Key",
+    keywords: ["清除生图密钥", "移除密钥", "删除密钥", "clear_custom_image_api_key"],
   },
   {
     id: "setting:custom_image_model",

@@ -73,6 +73,30 @@ class RuntimeConfigService(StateSnapshotMixin):
     """Runtime config domain: public config, settings, UI prefs/themes, avatars, skill tools, offline & health."""
 
     @staticmethod
+    def _mask_secret(raw: Any) -> str:
+        """Return a non-reversible masked hint (e.g. ``sk-••••1234``) or empty string."""
+        s = str(raw or "").strip()
+        if not s:
+            return ""
+        if len(s) < 4:
+            return "••••"
+        if len(s) < 8:
+            return f"••••{s[-2:]}"
+        tail = s[-4:]
+        for prefix in ("sk-proj-", "sk-ant-", "sk-or-", "sk-", "nap_", "AIza", "ghp_", "key-"):
+            if s.startswith(prefix) and len(s) >= len(prefix) + 4:
+                return f"{prefix}••••{tail}"
+        return f"••••{tail}"
+
+    @staticmethod
+    def _normalize_secret_input(raw: Any) -> str:
+        """Trim surrounding whitespace and accidental leading ``Bearer `` from pasted API keys."""
+        s = str(raw or "").strip()
+        if s.lower().startswith("bearer "):
+            s = s[7:].strip()
+        return s
+
+    @staticmethod
     def _normalize_companion_image_route(value: Any, *, strict: bool = False) -> str:
         """Normalize optional companion image route ('' = follow global queue, or nai/comfyui/sd_webui/online:<id>)."""
         if value is None:
@@ -190,6 +214,8 @@ class RuntimeConfigService(StateSnapshotMixin):
                 str(self.config.get("custom_image_api_url") or "").strip()
                 and str(self.config.get("custom_image_api_key") or "").strip()
             ),
+            "custom_image_api_key_set": False if is_group else bool(str(self.config.get("custom_image_api_key") or "").strip()),
+            "custom_image_api_key_hint": "" if is_group else self._mask_secret(self.config.get("custom_image_api_key")),
             "custom_image_model": "" if is_group else str(self.config.get("custom_image_model") or "").strip(),
             "llm_provider_scene_prompt": "" if is_group else str(self.config.get("llm_provider_scene_prompt") or "").strip(),
             "llm_provider_world_gen": "" if is_group else str(self.config.get("llm_provider_world_gen") or "").strip(),
@@ -558,6 +584,12 @@ class RuntimeConfigService(StateSnapshotMixin):
         changed: dict[str, Any] = {}
         # Validate sensitive/structured fields BEFORE mutating persisted state!
         validated_updates: dict[str, Any] = {}
+        clear_custom_image_key = payload.get("clear_custom_image_api_key")
+        if clear_custom_image_key is not None and type(clear_custom_image_key) is not bool:
+            raise ValueError("清除生图密钥标记无效，请使用明确的布尔值。")
+        clear_amap_sec = payload.get("clear_amap_security_code")
+        if clear_amap_sec is not None and type(clear_amap_sec) is not bool:
+            raise ValueError("清除高德安全密钥标记无效，请使用明确的布尔值。")
         for key, value in payload.items():
             if key not in UPDATABLE_SETTING_KEYS:
                 continue
@@ -639,6 +671,20 @@ class RuntimeConfigService(StateSnapshotMixin):
                 validated_updates[key] = normalize_ui_theme(value, default="dawn")
             elif key == "custom_image_api_url":
                 validated_updates[key] = await asyncio.to_thread(self._validate_custom_image_api_url, value)
+            elif key == "custom_image_api_key":
+                cleaned_key = self._normalize_secret_input(value)
+                if cleaned_key:
+                    if clear_custom_image_key is True:
+                        raise ValueError("不能同时保存新密钥与清除密钥，请二选一后再保存。")
+                    validated_updates[key] = cleaned_key
+                # Preserve-on-blank guard: blank/whitespace-only never overwrites stored key.
+            elif key == "amap_security_code":
+                cleaned_sec = str(value or "").strip()
+                if cleaned_sec:
+                    if clear_amap_sec is True:
+                        raise ValueError("不能同时保存新安全密钥与清除密钥，请二选一后再保存。")
+                    validated_updates[key] = cleaned_sec
+                # Preserve-on-blank guard: blank/whitespace-only never overwrites stored key.
             elif key in ("llm_provider_scene_prompt", "llm_provider_world_gen", "vision_provider_map_analyze"):
                 validated_updates[key] = str(value or "").strip()[:120]
             elif key == "image_backend_preference":
@@ -681,6 +727,10 @@ class RuntimeConfigService(StateSnapshotMixin):
 
         if payload.get("clear_proxy") is True:
             validated_updates["proxy_url"] = ""
+        if clear_custom_image_key is True:
+            validated_updates["custom_image_api_key"] = ""
+        if clear_amap_sec is True:
+            validated_updates["amap_security_code"] = ""
         # Keep proxy_url and legacy http_proxy synchronized seamlessly
         if "proxy_url" in validated_updates:
             validated_updates["http_proxy"] = validated_updates["proxy_url"]
@@ -705,7 +755,7 @@ class RuntimeConfigService(StateSnapshotMixin):
                     revision = int(self.storage.get_setting("settings_revision", 0))
                     if "base_settings_revision" in payload and int(payload["base_settings_revision"]) != revision:
                         raise ValueError("设置已被其他设备更新，请刷新后重新确认。")
-                    if "custom_image_api_url" in validated_updates and "custom_image_api_key" not in payload:
+                    if "custom_image_api_url" in validated_updates and "custom_image_api_key" not in validated_updates:
                         old_url = str(self.config.get("custom_image_api_url") or "").strip().rstrip("/")
                         if validated_updates["custom_image_api_url"].rstrip("/") != old_url:
                             validated_updates["custom_image_api_key"] = ""

@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const toUrl = (p) => pathToFileURL(p).href;
 
 import { readAllPageMarkupSync } from "./_markup_helper.mjs";
 import {
@@ -247,4 +249,228 @@ test("v1.3.2 MAP-1/MAP-2/MAP-3: mobile Settings & Global Search >=44px targets a
   assert.match(layoutCss, /#modal-settings\s+\.mc-btn-sm[\s\S]*?#btn-replay-onboarding-tour\s*\{[^}]*min-height:\s*44px;/, "MAP-1: Settings modal buttons must enforce >=44px");
   assert.match(livingCss, /@media\s*\(max-width:\s*768px\),\s*\(pointer:\s*coarse\)[\s\S]*?#global-search-input\s*\{[^}]*min-height:\s*44px;[\s\S]*?\.mc-gs-chip\s*\{[^}]*min-height:\s*44px;[\s\S]*?#btn-global-search-close[\s\S]*?min-height:\s*44px;/, "MAP-2: Global Search input, chips, and close buttons must enforce >=44px");
   assert.match(layoutCss, /@media\s*\(max-width:\s*1320px\)[\s\S]*?\.mc-distance-pill\s*\{[^}]*max-width:\s*240px;/, "MAP-3: 1220px topbar distance pill max-width must prevent km clipping");
+});
+
+test("v1.3.2 P0 auth fix: openCottageAuthAction imports navigateToCottage from ecosystem-bridge.js and passes deep-link hints", async () => {
+  const diagSrc = fs.readFileSync(path.join(PAGE_DIR, "js", "linkage-diagnostics.js"), "utf8");
+  assert.doesNotMatch(diagSrc, /import\(["']\.\/ecosystem-nav-helpers\.js/, "Must NOT import navigateToCottage from ecosystem-nav-helpers.js");
+  assert.match(diagSrc, /import\(["']\.\/ecosystem-bridge\.js\?v=1\.3\.2["']\)/, "Must import navigateToCottage from ecosystem-bridge.js");
+
+  const { openCottageAuthAction, resolveLinkageDiagnostics, openLinkageDiagnosticPopover } = await import(
+    toUrl(path.join(PAGE_DIR, "js", "linkage-diagnostics.js"))
+  );
+  const { buildCottageDashboardUrl, buildNavigateCottagePayload } = await import(
+    toUrl(path.join(PAGE_DIR, "js", "ecosystem-bridge.js"))
+  );
+
+  // 1. Deep-link URL & payload stay backward compatible when omitted, and include hints when passed
+  const plainUrl = buildCottageDashboardUrl({ dashboard_origin: "http://127.0.0.1:6185" });
+  assert.equal(plainUrl.includes("section=action"), false);
+  const deepUrl = buildCottageDashboardUrl(
+    { dashboard_origin: "http://127.0.0.1:6185" },
+    { section: "action", focus: "cep-auth", ext: "astrbot_plugin_map_companion" }
+  );
+  assert.ok(deepUrl.includes("section=action"));
+  assert.ok(deepUrl.includes("focus=cep-auth"));
+  assert.ok(deepUrl.includes("ext=astrbot_plugin_map_companion"));
+
+  const deepPayload = buildNavigateCottagePayload({}, { section: "action", focus: "cep-auth", ext: "astrbot_plugin_map_companion" });
+  assert.equal(deepPayload.section, "action");
+  assert.equal(deepPayload.focus, "cep-auth");
+  assert.equal(deepPayload.ext, "astrbot_plugin_map_companion");
+
+  // 2. Real openCottageAuthAction invokes ecosystem-bridge.js navigateToCottage without swallowing TypeError!
+  const navCalls = [];
+  const toasts = [];
+  const fakeWin = {
+    location: { origin: "http://127.0.0.1:6185", href: "http://127.0.0.1:6185/" },
+    AstrBotPluginView: {
+      navigatePluginView(pluginName, pageName, queryParams) {
+        navCalls.push({ pluginName, pageName, queryParams });
+        return Promise.resolve({ ok: true, navigated: true });
+      },
+    },
+  };
+  const res = await openCottageAuthAction(
+    { ui: { toast: (m, t, d) => toasts.push({ m, t, d }) } },
+    { state: { companion_connected: true } },
+    { win: fakeWin, doc: null }
+  );
+  assert.ok(res && res.dispatched === true, "openCottageAuthAction must genuinely dispatch navigation");
+  assert.equal(navCalls.length, 1);
+  assert.equal(navCalls[0].pluginName, "astrbot_plugin_private_companion");
+  assert.deepEqual(navCalls[0].queryParams, {
+    section: "action",
+    focus: "cep-auth",
+    ext: "astrbot_plugin_map_companion",
+  });
+  assert.ok(toasts.some((x) => x.m.includes("7.6.x")), "Toast should include official 7.6.x helpful tip");
+
+  // 3. Pure-QQ 4-core alignment: 4 core caps without device_context.read => green full!
+  const qqDiag = resolveLinkageDiagnostics({
+    companion_connected: true,
+    companion_permissions: {
+      bound: true,
+      granted: ["role_identity.read", "role_context.read", "external_state.write", "room_state.sync"],
+    },
+    scene_snapshot: { weather: { condition: "晴", temperature_c: 20, source: "host:qweather" } },
+    config: { ui_theme_configured: "auto_follow_cottage" },
+  });
+  assert.equal(qqDiag.status, "full");
+  assert.equal(qqDiag.cls, "is-full");
+  assert.equal(qqDiag.coreGrantedCount, 5);
+  assert.equal(qqDiag.coreTotalCount, 5);
+  assert.equal(qqDiag.items.find((i) => i.id === "device_location")?.optional, true);
+
+  // 4. Pending authorization popover renders collapsible 30s guide with official 7.6.x workaround
+  const prevDoc = globalThis.document;
+  const fakeBody = {
+    children: [],
+    appendChild(el) { this.children.push(el); },
+  };
+  globalThis.document = {
+    body: fakeBody,
+    getElementById: () => null,
+    createElement(tag) {
+      const attrs = {};
+      return {
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        innerHTML: "",
+        style: {},
+        setAttribute(k, v) { attrs[k] = v; },
+        querySelector: () => null,
+        focus() {},
+        remove() {},
+      };
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  try {
+    const pop = openLinkageDiagnosticPopover(null, {
+      companion_connected: true,
+      linkage_status: "pending_authorization",
+      companion_permissions: { bound: false, authorized: false, granted: [] },
+    });
+    assert.ok(pop && pop.innerHTML.includes("30 秒开启陪伴授权"));
+    assert.ok(pop.innerHTML.includes("7.6.x"));
+    assert.ok(pop.innerHTML.includes("勾选推荐同频"));
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+});
+
+test("v1.3.2 P1 secret UX: 4-state pill, no keystroke wipe on URL edit, draft eye toggle & /v1 hint", async () => {
+  const persistSrc = fs.readFileSync(path.join(PAGE_DIR, "js", "settings-persistence.js"), "utf8");
+  assert.doesNotMatch(
+    persistSrc,
+    /id\s*===\s*["']custom-image-url["'][\s\S]{0,80}field\(["']custom-image-key["']\)\.value\s*=\s*["']["']/,
+    "Must NOT wipe custom-image-key on every custom-image-url keystroke!"
+  );
+
+  const { isBareOpenAiBaseUrl, normalizeSecretInput, syncCustomImageSecretUi } = await import(
+    toUrl(path.join(PAGE_DIR, "js", "settings-form-renderer.js"))
+  );
+
+  assert.equal(isBareOpenAiBaseUrl("https://api.example.com"), true);
+  assert.equal(isBareOpenAiBaseUrl("https://api.example.com/"), true);
+  assert.equal(isBareOpenAiBaseUrl("https://api.example.com/v1"), false);
+  assert.equal(normalizeSecretInput("  Bearer sk-abc12345  "), "sk-abc12345");
+
+  const makeEl = (id, init = {}) => {
+    const attrs = {};
+    return {
+      id,
+      value: "",
+      type: "text",
+      checked: false,
+      hidden: false,
+      disabled: false,
+      placeholder: "",
+      textContent: "",
+      className: "",
+      dataset: {},
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k] ?? null; },
+      ...init,
+    };
+  };
+
+  const els = new Map([
+    ["settings-custom-image-key", makeEl("settings-custom-image-key", { type: "password" })],
+    ["settings-custom-image-url", makeEl("settings-custom-image-url")],
+    ["settings-custom-image-key-pill", makeEl("settings-custom-image-key-pill")],
+    ["btn-toggle-custom-image-key-vis", makeEl("btn-toggle-custom-image-key-vis", { hidden: true })],
+    ["settings-clear-custom-image-key-wrap", makeEl("settings-clear-custom-image-key-wrap", { hidden: true })],
+    ["settings-clear-custom-image-key", makeEl("settings-clear-custom-image-key")],
+    ["settings-custom-image-url-v1-hint", makeEl("settings-custom-image-url-v1-hint", { hidden: true })],
+    ["settings-custom-image-url-change-hint", makeEl("settings-custom-image-url-change-hint", { hidden: true })],
+  ]);
+
+  const prevDoc = globalThis.document;
+  globalThis.document = { getElementById: (id) => els.get(id) || null };
+  try {
+    // State 1: Unset
+    let r = syncCustomImageSecretUi({ custom_image_api_key_set: false, custom_image_api_key_hint: "" });
+    assert.equal(r.stateKey, "empty");
+    assert.equal(els.get("settings-custom-image-key-pill").textContent, "未配置");
+    assert.equal(els.get("btn-toggle-custom-image-key-vis").hidden, true);
+    assert.equal(els.get("settings-clear-custom-image-key-wrap").hidden, true);
+
+    // State 2: Saved on server (shows non-reversible hint, hides eye toggle, shows clear checkbox)
+    els.get("settings-custom-image-url").value = "https://img.example.com/v1";
+    r = syncCustomImageSecretUi({
+      custom_image_api_url: "https://img.example.com/v1",
+      custom_image_api_key_set: true,
+      custom_image_api_key_hint: "sk-••••9876",
+    });
+    assert.equal(r.stateKey, "saved");
+    assert.equal(els.get("settings-custom-image-key-pill").textContent, "✓ 已保存 · sk-••••9876");
+    assert.equal(els.get("btn-toggle-custom-image-key-vis").hidden, true);
+    assert.equal(els.get("settings-clear-custom-image-key-wrap").hidden, false);
+    assert.equal(els.get("settings-custom-image-url-v1-hint").hidden, true);
+    assert.equal(els.get("settings-custom-image-url-change-hint").hidden, true);
+
+    // Bare domain URL shows gentle /v1 hint AND non-destructive URL-change hint without wiping key!
+    els.get("settings-custom-image-url").value = "https://new-host.example.com";
+    r = syncCustomImageSecretUi({
+      custom_image_api_url: "https://img.example.com/v1",
+      custom_image_api_key_set: true,
+      custom_image_api_key_hint: "sk-••••9876",
+    });
+    assert.equal(els.get("settings-custom-image-url-v1-hint").hidden, false);
+    assert.equal(els.get("settings-custom-image-url-change-hint").hidden, false);
+
+    // State 3: Typing new draft key -> draft pill + eye toggle becomes visible + URL-change warning hides
+    els.get("settings-custom-image-key").value = "sk-draft-11223344";
+    r = syncCustomImageSecretUi({
+      custom_image_api_url: "https://img.example.com/v1",
+      custom_image_api_key_set: true,
+      custom_image_api_key_hint: "sk-••••9876",
+    });
+    assert.equal(r.stateKey, "draft");
+    assert.equal(els.get("settings-custom-image-key-pill").textContent, "● 待保存新密钥 · 点击保存生效");
+    assert.equal(els.get("btn-toggle-custom-image-key-vis").hidden, false);
+    assert.equal(els.get("settings-custom-image-url-change-hint").hidden, true);
+
+    // State 4: Explicit clear checked -> warn pill, input disabled, eye hidden & reset to password
+    els.get("settings-custom-image-key").type = "text";
+    els.get("settings-clear-custom-image-key").checked = true;
+    r = syncCustomImageSecretUi({
+      custom_image_api_url: "https://img.example.com/v1",
+      custom_image_api_key_set: true,
+      custom_image_api_key_hint: "sk-••••9876",
+    });
+    assert.equal(r.stateKey, "clearing");
+    assert.equal(els.get("settings-custom-image-key-pill").textContent, "⚠ 保存后清除");
+    assert.equal(els.get("settings-custom-image-key").disabled, true);
+    assert.equal(els.get("settings-custom-image-key").type, "password");
+    assert.equal(els.get("btn-toggle-custom-image-key-vis").hidden, true);
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
 });

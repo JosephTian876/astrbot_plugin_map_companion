@@ -1,5 +1,6 @@
 import { store } from "./state-store.js";
 import { apiClient } from "./api-client.js";
+import { normalizeSecretInput, syncCustomImageSecretUi } from "./settings-form-renderer.js";
 
 const keys = {
   "engine-tier": "map_engine_tier",
@@ -55,24 +56,47 @@ function changes(session) {
     const key = keys[id];
     if (!key) continue;
     const input = field(id);
-    const value = valueOf(input);
+    if (!input) continue;
+    const rawValue = valueOf(input);
+    const value = key === "custom_image_api_key" ? normalizeSecretInput(rawValue) : rawValue;
     if (key === "custom_image_api_key" && !value) continue;
     if (key === "proxy_url" && !value && session.config.proxy_configured) continue;
     const parsed = key === "proxy_bypass_domains" ? value.split(/[,，;\n]+/).map(item => item.trim()).filter(Boolean) : value;
     if (JSON.stringify(session.config[key]) !== JSON.stringify(parsed)) result[key] = parsed;
   }
-  if (field("clear-proxy").checked) {
+  if (field("clear-proxy")?.checked) {
     delete result.proxy_url;
     result.clear_proxy = true;
+  }
+  if (field("clear-custom-image-key")?.checked) {
+    delete result.custom_image_api_key;
+    result.clear_custom_image_api_key = true;
   }
   if (Object.hasOwn(result, "scene_auto_generate")) result.auto_generate_scene_art = result.scene_auto_generate;
   return result;
 }
 
-function clearSecrets() {
-  field("custom-image-key").value = "";
-  field("proxy-url").value = "";
-  field("clear-proxy").checked = false;
+function clearSecrets(config = null) {
+  const keyEl = field("custom-image-key");
+  if (keyEl) {
+    keyEl.value = "";
+    if (keyEl.type !== "password") keyEl.type = "password";
+  }
+  const clearKeyEl = field("clear-custom-image-key");
+  if (clearKeyEl) clearKeyEl.checked = false;
+  const proxyEl = field("proxy-url");
+  if (proxyEl) proxyEl.value = "";
+  const clearProxyEl = field("clear-proxy");
+  if (clearProxyEl) clearProxyEl.checked = false;
+  if (config) syncCustomImageSecretUi(config);
+  else {
+    const eyeBtn = document.getElementById("btn-toggle-custom-image-key-vis");
+    if (eyeBtn) {
+      eyeBtn.hidden = true;
+      eyeBtn.setAttribute("aria-pressed", "false");
+      eyeBtn.textContent = "👁";
+    }
+  }
 }
 
 export function bindSettingsForm(app) {
@@ -100,9 +124,15 @@ export function bindSettingsForm(app) {
       !Number.isInteger(config?.settings_revision);
     app.settingsSession = { target: store.target, revision: config?.settings_revision, config, readOnly,
       changed: new Set(), version: 0, pending: false };
-    field("custom-image-key").value = "";
-    field("clear-proxy").checked = false;
-    field("clear-proxy-wrap").hidden = !config.proxy_configured;
+    const keyEl = field("custom-image-key");
+    if (keyEl) {
+      keyEl.value = "";
+      if (keyEl.type !== "password") keyEl.type = "password";
+    }
+    const clearKeyEl = field("clear-custom-image-key");
+    if (clearKeyEl) clearKeyEl.checked = false;
+    if (field("clear-proxy")) field("clear-proxy").checked = false;
+    if (field("clear-proxy-wrap")) field("clear-proxy-wrap").hidden = !config?.proxy_configured;
     for (const input of form.elements) {
       if (input.hasAttribute("data-close-modal")) continue;
       if (readOnly && !input.disabled) {
@@ -113,6 +143,7 @@ export function bindSettingsForm(app) {
         input.disabled = false;
       }
     }
+    syncCustomImageSecretUi(config || {}, { readOnly });
     const locked = Boolean(window.__MC_ANDROID_LOCKED_THEME__);
     for (const button of form.querySelectorAll("[data-pick-theme], #settings-auto-follow-cottage")) {
       button.disabled = readOnly || locked;
@@ -121,15 +152,42 @@ export function bindSettingsForm(app) {
       locked ? "本页外观跟随手机主题，请在手机设置中切换。" : "");
     app.modelSettings?.resetCity?.();
   };
+  const eyeBtn = document.getElementById("btn-toggle-custom-image-key-vis");
+  eyeBtn?.addEventListener("click", () => {
+    const session = app.settingsSession;
+    const keyEl = field("custom-image-key");
+    if (!keyEl || (session && session.readOnly)) return;
+    if (!normalizeSecretInput(keyEl.value)) {
+      keyEl.type = "password";
+      syncCustomImageSecretUi(session?.config || store.state.config || {}, { readOnly: Boolean(session?.readOnly) });
+      return;
+    }
+    keyEl.type = keyEl.type === "password" ? "text" : "password";
+    syncCustomImageSecretUi(session?.config || store.state.config || {}, { readOnly: Boolean(session?.readOnly) });
+  });
+
   const changed = event => {
     const session = app.settingsSession;
-    if (!session || session.readOnly || !event.target.id.startsWith("settings-")) return;
+    if (!session || session.readOnly || !event.target?.id?.startsWith("settings-")) return;
     const id = event.target.id.slice(9);
-    if (!(id in keys) && id !== "clear-proxy") return;
+    if (!(id in keys) && id !== "clear-proxy" && id !== "clear-custom-image-key") return;
     session.changed.add(id);
     session.version++;
-    if (id === "custom-image-url" && event.type === "input") field("custom-image-key").value = "";
-    if (id === "proxy-url") field("clear-proxy").checked = false;
+    if (id === "proxy-url" && field("clear-proxy")) field("clear-proxy").checked = false;
+    if (id === "custom-image-key") {
+      const clearKeyEl = field("clear-custom-image-key");
+      if (clearKeyEl && normalizeSecretInput(field("custom-image-key")?.value)) clearKeyEl.checked = false;
+    }
+    if (id === "clear-custom-image-key" && field("clear-custom-image-key")?.checked) {
+      const keyEl = field("custom-image-key");
+      if (keyEl) {
+        keyEl.value = "";
+        keyEl.type = "password";
+      }
+    }
+    if (id === "custom-image-url" || id === "custom-image-key" || id === "clear-custom-image-key") {
+      syncCustomImageSecretUi(session.config || {}, { readOnly: session.readOnly });
+    }
   };
   form.addEventListener("input", changed);
   form.addEventListener("change", changed);
@@ -164,9 +222,15 @@ export function bindSettingsForm(app) {
       session.changed.clear();
       session.config = store.state.config;
       app.ui.syncSettingsForm?.(store.state);
-      field("custom-image-key").value = "";
-      field("clear-proxy").checked = false;
-      field("clear-proxy-wrap").hidden = !session.config.proxy_configured;
+      const keyEl = field("custom-image-key");
+      if (keyEl) {
+        keyEl.value = "";
+        keyEl.type = "password";
+      }
+      if (field("clear-custom-image-key")) field("clear-custom-image-key").checked = false;
+      if (field("clear-proxy")) field("clear-proxy").checked = false;
+      if (field("clear-proxy-wrap")) field("clear-proxy-wrap").hidden = !session.config.proxy_configured;
+      syncCustomImageSecretUi(session.config || {}, { readOnly: session.readOnly });
       if (session.hostPending) mark("本地已保存，宿主尚未确认。再次保存可重试同步。");
       else app.ui.closeModal(modal.id);
     } catch (error) {

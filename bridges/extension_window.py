@@ -110,6 +110,8 @@ class ExtensionWindow:
             self._methods = frozenset(declared.get("cep_v2_primitives") or ())
             offered = frozenset(declared.get("extension_data_capabilities") or ())
             self._requested = _REQUESTED & offered if offered else _REQUESTED
+            if self._methods and "record_external_afterglow" not in self._methods:
+                self._requested = self._requested - {"afterglow.record"}
             if not {"register_extension", "get_extension_target"} <= self._methods:
                 return
             reg_fn = self._api.register_extension

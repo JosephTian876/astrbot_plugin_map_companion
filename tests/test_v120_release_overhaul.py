@@ -280,31 +280,32 @@ def test_expansion_hub_multi_mirror_china_failover(tmp_path: Path):
 
 
 def test_honest_16_capability_linkage_diagnostics_and_presets():
-    assert len(EXTENDED_LINKAGE_CAPABILITY_SPECS) == 11
-    assert len(STANDARD_LINKAGE_CAPABILITIES) == 12
+    assert len(EXTENDED_LINKAGE_CAPABILITY_SPECS) == 12
+    assert len(STANDARD_LINKAGE_CAPABILITIES) == 10
     assert len(FULL_LINKAGE_CAPABILITIES) == 16
     assert set(LINKAGE_PRESETS.keys()) == {"basic", "standard", "full"}
 
-    # Only 5 core granted (missing extended caps) -> NOT falsely full!
-    _st_basic, diag_basic = derive_linkage_diagnostics(
+    # Only 4 core granted (matches Cottage recommended preset) -> full basic linkage, basic tier!
+    st_basic, diag_basic = derive_linkage_diagnostics(
         companion_connected=True,
         bridge_tier="cep_v2",
         companion_permissions={
             "bound": True,
             "granted": [
-                "role_identity.read", "role_context.read", "external_state.write", "room_state.sync", "device_context.read",
+                "role_identity.read", "role_context.read", "external_state.write", "room_state.sync",
             ],
             "available": list(FULL_LINKAGE_CAPABILITIES),
         },
         private_chat_binding={"host_connected": True, "bridge_tier": "cep_v2"},
     )
-    assert diag_basic["granted_count"] == 5
-    assert diag_basic["all_granted_count"] == 5
+    assert st_basic == "full"
+    assert diag_basic["granted_count"] == 4
+    assert diag_basic["all_granted_count"] == 4
     assert diag_basic["all_total_count"] == 16
     assert diag_basic["capability_tier"] == "basic"
-    assert len(diag_basic["extended_capabilities"]) == 11
+    assert len(diag_basic["extended_capabilities"]) == 12
 
-    # Standard 12 granted -> standard tier
+    # Standard 10 granted (without mobile GPS or optional afterglow) -> standard tier!
     _st_std, diag_std = derive_linkage_diagnostics(
         companion_connected=True,
         bridge_tier="cep_v2",
@@ -316,7 +317,8 @@ def test_honest_16_capability_linkage_diagnostics_and_presets():
         private_chat_binding={"host_connected": True, "bridge_tier": "cep_v2"},
     )
     assert diag_std["capability_tier"] == "standard"
-    assert diag_std["all_granted_count"] == 12
+    assert diag_std["all_granted_count"] == 10
+    assert diag_std["missing_standard_capabilities"] == []
 
     # Multi-target ambiguity surfaces clear hint (referencing permissions section, not basic)
     _st_amb, diag_amb = derive_linkage_diagnostics(
@@ -344,7 +346,7 @@ def test_honest_16_capability_linkage_diagnostics_and_presets():
     assert diag_t0["capability_tier"] == "partial_basic"
     assert diag_t0["capability_tier_label"]
     assert diag_t0["multi_target_hint"] == ""
-    assert len(diag_t0["extended_capabilities"]) == 11
+    assert len(diag_t0["extended_capabilities"]) == 12
     assert all(c["status"] == "unavailable" and not c["granted"] for c in diag_t0["extended_capabilities"])
     assert diag_t0["all_granted_count"] == 1
     assert diag_t0["all_total_count"] == 16
@@ -362,7 +364,7 @@ def test_honest_16_capability_linkage_diagnostics_and_presets():
     )
     assert diag_v1["capability_tier"] == "full"
     assert diag_v1["capability_tier_label"]
-    assert len(diag_v1["extended_capabilities"]) == 11
+    assert len(diag_v1["extended_capabilities"]) == 12
     assert all(c["status"] == "granted" and c["granted"] for c in diag_v1["extended_capabilities"])
     assert diag_v1["all_granted_count"] == 16
     assert diag_v1["all_total_count"] == 16

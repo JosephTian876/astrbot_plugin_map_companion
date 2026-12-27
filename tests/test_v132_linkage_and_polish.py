@@ -489,3 +489,176 @@ async def test_chinese_capable_online_image_falls_back_cleanly_on_polisher_refus
         assert len(host.submissions) == 1
     finally:
         svc.close()
+
+
+def test_linkage_4_core_alignment_and_graceful_afterglow_legacy_host() -> None:
+    from bridges.extension_window import ExtensionWindow
+    from core.services.state_snapshot import (
+        DEFAULT_SYNC_CAPABILITIES,
+        FULL_LINKAGE_CAPABILITIES,
+        STANDARD_LINKAGE_CAPABILITIES,
+        derive_linkage_diagnostics,
+    )
+
+    assert DEFAULT_SYNC_CAPABILITIES == (
+        "role_identity.read",
+        "role_context.read",
+        "external_state.write",
+        "room_state.sync",
+    )
+    assert "device_context.read" not in DEFAULT_SYNC_CAPABILITIES
+    assert "afterglow.record" not in STANDARD_LINKAGE_CAPABILITIES
+    assert "device_context.read" in FULL_LINKAGE_CAPABILITIES
+    assert "afterglow.record" in FULL_LINKAGE_CAPABILITIES
+
+    # 1. Pure-QQ user clicks Cottage 4-item recommended preset -> clean green full (NOT partial!)
+    st_qq, diag_qq = derive_linkage_diagnostics(
+        companion_connected=True,
+        bridge_tier="cep_v2",
+        companion_permissions={
+            "bound": True,
+            "granted": list(DEFAULT_SYNC_CAPABILITIES),
+            "pending": ["device_context.read", "afterglow.record"],
+        },
+        private_chat_binding={"host_connected": True, "bridge_tier": "cep_v2"},
+    )
+    assert st_qq == "full"
+    assert diag_qq["granted_count"] == 4
+    assert diag_qq["total_default_count"] == 4
+    assert diag_qq["missing_default_capabilities"] == []
+    dev_row = next(c for c in diag_qq["extended_capabilities"] if c["key"] == "device_context.read")
+    assert dev_row["optional"] is True
+
+    # 2. Official 7.6.x user enables all 15 Cottage UI switches (all except unexposed afterglow.record)
+    # -> reaches full tier with ZERO impossible afterglow amber warning!
+    all_except_afterglow = [k for k in FULL_LINKAGE_CAPABILITIES if k != "afterglow.record"]
+    st_76, diag_76 = derive_linkage_diagnostics(
+        companion_connected=True,
+        bridge_tier="cep_v2",
+        companion_permissions={
+            "bound": True,
+            "granted": all_except_afterglow,
+            "pending": ["afterglow.record"],
+            "available": list(FULL_LINKAGE_CAPABILITIES),
+        },
+        private_chat_binding={"host_connected": True, "bridge_tier": "cep_v2"},
+    )
+    assert st_76 == "full"
+    assert diag_76["capability_tier"] == "full"
+    assert diag_76["missing_standard_capabilities"] == []
+    assert diag_76["missing_autonomous_capabilities"] == []
+    assert not any(g["key"] == "afterglow.record" for g in diag_76["host_capability_gaps"])
+
+    # 3. Older host without record_external_afterglow primitive automatically marks afterglow.record unavailable
+    class _LegacyHostApi:
+        def capabilities(self):
+            return {
+                "cep_v2_primitives": ["register_extension", "get_extension_target", "put_external_state"],
+                "extension_data_capabilities": list(FULL_LINKAGE_CAPABILITIES),
+            }
+
+        def register_extension(self, *_args, **_kwargs):
+            return "tok-legacy"
+
+        def get_extension_target(self, **_kwargs):
+            return {
+                "ok": True,
+                "user_id": "u1",
+                "role_id": "r1",
+                "account_id": "a1",
+                "window_id": "w1",
+                "authorization_version": "v1",
+                "capabilities": list(DEFAULT_SYNC_CAPABILITIES),
+            }
+
+    ew = ExtensionWindow(_LegacyHostApi(), plugin=SimpleNamespace(), primary_role="r1", active=lambda: True)
+    perms = ew.permissions()
+    assert "afterglow.record" in perms["unavailable"]
+    assert "afterglow.record" not in perms["pending"]
+
+
+@pytest.mark.asyncio
+async def test_custom_image_api_key_safe_secret_contract_and_preserve_on_blank(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    svc = MapCompanionService(
+        plugin_root=PLUGIN_ROOT,
+        data_dir=tmp_path / "map_data",
+        offline_weather_only=True,
+        config={"enable_online_routing": False},
+    )
+    try:
+        # 1. Initially unset
+        pub0 = svc._public_config(scope="private")
+        assert pub0["custom_image_api_key_set"] is False
+        assert pub0["custom_image_api_key_hint"] == ""
+        assert "custom_image_api_key" not in pub0
+
+        # 2. Save URL + key with accidental leading "Bearer " and whitespace
+        with patch("core.proxy_config.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+            await svc.update_settings(
+                {
+                    "custom_image_api_url": "https://img.example.com/v1",
+                    "custom_image_api_key": "  Bearer sk-realkey9876543210  ",
+                    "amap_security_code": "sec-amap-9999",
+                }
+            )
+            assert svc.config["custom_image_api_key"] == "sk-realkey9876543210"
+            assert svc.config["amap_security_code"] == "sec-amap-9999"
+
+            pub1 = svc._public_config(scope="private")
+            assert pub1["custom_image_api_key_set"] is True
+            assert pub1["custom_image_api_key_hint"] == "sk-••••3210"
+            assert "sk-realkey9876543210" not in json.dumps(pub1, ensure_ascii=False)
+
+            # Group scope MUST strictly redact both _set and _hint
+            pub_grp = svc._public_config(scope="group")
+            assert pub_grp["custom_image_api_key_set"] is False
+            assert pub_grp["custom_image_api_key_hint"] == ""
+
+            # 3. Server-side preserve-on-blank guard: blank "" or whitespace NEVER wipes stored keys!
+            await svc.update_settings(
+                {
+                    "custom_image_api_key": "   ",
+                    "amap_security_code": "",
+                    "custom_image_model": "gpt-image-1",
+                }
+            )
+            assert svc.config["custom_image_api_key"] == "sk-realkey9876543210"
+            assert svc.config["amap_security_code"] == "sec-amap-9999"
+
+            # 4. Changing URL WITH a new key in the same save updates both atomically
+            await svc.update_settings(
+                {
+                    "custom_image_api_url": "https://img2.example.com/v1",
+                    "custom_image_api_key": "sk-nextkey55556666",
+                }
+            )
+            assert svc.config["custom_image_api_url"] == "https://img2.example.com/v1"
+            assert svc.config["custom_image_api_key"] == "sk-nextkey55556666"
+            assert svc._public_config(scope="private")["custom_image_api_key_hint"] == "sk-••••6666"
+
+            # 5. Conflict: clear_custom_image_api_key=True + non-empty key raises ValueError
+            with pytest.raises(ValueError):
+                await svc.update_settings(
+                    {
+                        "clear_custom_image_api_key": True,
+                        "custom_image_api_key": "sk-conflict-1234",
+                    }
+                )
+            assert svc.config["custom_image_api_key"] == "sk-nextkey55556666"
+
+            # 6. Explicit clear_custom_image_api_key=True & clear_amap_security_code=True clears cleanly
+            await svc.update_settings(
+                {
+                    "clear_custom_image_api_key": True,
+                    "clear_amap_security_code": True,
+                }
+            )
+            assert svc.config["custom_image_api_key"] == ""
+            assert svc.config["amap_security_code"] == ""
+            pub_cleared = svc._public_config(scope="private")
+            assert pub_cleared["custom_image_api_key_set"] is False
+            assert pub_cleared["custom_image_api_key_hint"] == ""
+    finally:
+        svc.close()
