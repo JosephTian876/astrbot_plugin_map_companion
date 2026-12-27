@@ -195,6 +195,28 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
   font-variant-numeric: tabular-nums;
 }
 
+@media (max-width: 768px), (pointer: coarse) {
+  .mc-gs-input,
+  #global-search-input {
+    min-height: 44px;
+  }
+
+  .mc-gs-chip {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+
+  #btn-global-search-clear,
+  #btn-global-search-close,
+  .mc-gs-input-row .mc-btn-sm {
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+}
+
 .mc-gs-results {
   flex: 1 1 auto;
   min-height: 0;
@@ -1099,8 +1121,8 @@ body:has(.mc-gs-backdrop.is-open) .mc-toast-stack {
   }
 
   .mc-gs-chip {
-    min-height: 34px;
-    padding: 6px 11px;
+    min-height: 44px;
+    padding: 8px 12px;
   }
 
   .mc-album-grid {

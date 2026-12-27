@@ -236,3 +236,15 @@ test("v1.3.2 final QA polish: secondary Scene/Indoor/Custom-Art mobile targets >
     assert.match(mobCss, re, `Secondary mobile touch target < 44px for ${label}`);
   }
 });
+
+test("v1.3.2 MAP-1/MAP-2/MAP-3: mobile Settings & Global Search >=44px targets and 1220px distance pill no-clip", () => {
+  const layoutCss = fs.readFileSync(path.join(PAGE_DIR, "styles", "layout.css"), "utf8");
+  const livingCss = fs.readFileSync(path.join(PAGE_DIR, "styles", "v24-living.css"), "utf8");
+  const settingsMarkup = fs.readFileSync(path.join(PAGE_DIR, "js", "lazy-settings-markup.js"), "utf8");
+
+  assert.doesNotMatch(settingsMarkup, /id=\\"btn-replay-onboarding-tour\\"[^>]*style=\\"height:\s*38px/, "Tour replay button must not hardcode inline height: 38px");
+  assert.match(layoutCss, /@media\s*\(max-width:\s*768px\),\s*\(pointer:\s*coarse\)[\s\S]*?#settings-companion-image-route\s*\{[^}]*min-height:\s*44px;/, "MAP-1: .mc-select & #settings-companion-image-route must enforce >=44px");
+  assert.match(layoutCss, /#modal-settings\s+\.mc-btn-sm[\s\S]*?#btn-replay-onboarding-tour\s*\{[^}]*min-height:\s*44px;/, "MAP-1: Settings modal buttons must enforce >=44px");
+  assert.match(livingCss, /@media\s*\(max-width:\s*768px\),\s*\(pointer:\s*coarse\)[\s\S]*?#global-search-input\s*\{[^}]*min-height:\s*44px;[\s\S]*?\.mc-gs-chip\s*\{[^}]*min-height:\s*44px;[\s\S]*?#btn-global-search-close[\s\S]*?min-height:\s*44px;/, "MAP-2: Global Search input, chips, and close buttons must enforce >=44px");
+  assert.match(layoutCss, /@media\s*\(max-width:\s*1320px\)[\s\S]*?\.mc-distance-pill\s*\{[^}]*max-width:\s*240px;/, "MAP-3: 1220px topbar distance pill max-width must prevent km clipping");
+});

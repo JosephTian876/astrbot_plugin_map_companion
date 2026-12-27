@@ -744,7 +744,7 @@
   .mc-distance-pill {
     flex: 0 1 auto;
     min-width: 0;
-    max-width: 172px;
+    max-width: 240px;
   }
 }
 
@@ -754,7 +754,7 @@
     font-size: 10.5px;
   }
   .mc-distance-pill {
-    max-width: 148px;
+    max-width: 212px;
   }
 }
 
@@ -1906,6 +1906,43 @@
   resize: vertical;
   min-height: 74px;
   line-height: 1.5;
+}
+
+#btn-replay-onboarding-tour {
+  min-height: 38px;
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .mc-select,
+  .mc-input,
+  #settings-companion-image-route {
+    min-height: 44px;
+  }
+
+  #modal-settings .mc-btn-sm,
+  #modal-settings .mc-btn-xs,
+  .mc-settings-modal .mc-btn-sm,
+  #btn-replay-onboarding-tour {
+    min-height: 44px;
+    height: auto;
+  }
+
+  .mc-modal-head .mc-btn-sm,
+  .mc-modal-head [data-close-modal],
+  .mc-modal-header [data-close-modal],
+  .mc-help-btn {
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  details.mc-settings-about-details > summary {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+  }
 }
 
 .mc-grid-2 {

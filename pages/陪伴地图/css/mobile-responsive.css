@@ -424,6 +424,33 @@
 :root[data-embed="android"] .mc-select,
 :root[data-embed="android"] .mc-textarea {
   font-size: max(16px, 1em);
+  min-height: 44px;
+}
+
+:root.mc-mobile-ui #modal-settings .mc-btn-sm,
+:root.mc-mobile-ui #modal-settings .mc-btn-xs,
+:root.mc-mobile-ui .mc-settings-modal .mc-btn-sm,
+:root.mc-mobile-ui #btn-replay-onboarding-tour,
+:root[data-embed="android"] #modal-settings .mc-btn-sm,
+:root[data-embed="android"] #modal-settings .mc-btn-xs,
+:root[data-embed="android"] .mc-settings-modal .mc-btn-sm,
+:root[data-embed="android"] #btn-replay-onboarding-tour {
+  min-height: 44px;
+  height: auto;
+}
+
+:root.mc-mobile-ui .mc-gs-chip,
+:root.mc-mobile-ui #btn-global-search-clear,
+:root.mc-mobile-ui #btn-global-search-close,
+:root.mc-mobile-ui .mc-modal-head .mc-btn-sm,
+:root.mc-mobile-ui .mc-modal-head [data-close-modal],
+:root[data-embed="android"] .mc-gs-chip,
+:root[data-embed="android"] #btn-global-search-clear,
+:root[data-embed="android"] #btn-global-search-close,
+:root[data-embed="android"] .mc-modal-head .mc-btn-sm,
+:root[data-embed="android"] .mc-modal-head [data-close-modal] {
+  min-height: 44px;
+  min-width: 44px;
 }
 
 :root.mc-mobile-ui #btn-open-global-search .mc-btn-label-hide-xs,

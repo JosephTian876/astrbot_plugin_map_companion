@@ -1,4 +1,4 @@
-import{a as t}from"./chunk-4ZEJ3WGZ.js?v=1.3.2";var n={};t(n,{SETTINGS_MODAL_MARKUP:()=>e});var e=`    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+import{a as t}from"./chunk-UWLWW6PI.js?v=1.3.2";var n={};t(n,{SETTINGS_MODAL_MARKUP:()=>e});var e=`    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="mc-modal mc-modal-card mc-modal-wide">
         <div class="mc-modal-head mc-modal-header">
           <h2 id="settings-title">\u2699\uFE0F \u5916\u89C2\u4E3B\u9898\u3001\u5730\u56FE\u6A21\u5F0F\u4E0E\u4E2A\u6027\u8BBE\u7F6E</h2>
@@ -137,7 +137,7 @@ import{a as t}from"./chunk-4ZEJ3WGZ.js?v=1.3.2";var n={};t(n,{SETTINGS_MODAL_MAR
               </div>
               <div class="mc-field">
                 <label class="mc-label" for="btn-replay-onboarding-tour">\u4EA4\u4E92\u5F0F\u65B0\u624B\u5F15\u5BFC</label>
-                <button type="button" class="mc-btn mc-btn-sm" id="btn-replay-onboarding-tour" style="height: 38px; justify-content: center;">
+                <button type="button" class="mc-btn mc-btn-sm" id="btn-replay-onboarding-tour" style="justify-content: center;">
                   \u2728 \u91CD\u65B0\u64AD\u653E\u65B0\u624B\u5F15\u5BFC\uFF086 \u6B65\u5BFC\u89C8\uFF09
                 </button>
               </div>
