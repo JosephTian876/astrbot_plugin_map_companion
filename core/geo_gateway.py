@@ -288,23 +288,43 @@ MAX_TILE_BATCH_SIZE = 16
 _BATCH_TILE_PATH_RE = re.compile(r"^/api/tiles/([A-Za-z0-9_-]+)/(\d+)/(\d+)/(\d+)$")
 _BATCH_PROXY_PATH_RE = re.compile(r"^/api/tile-proxy((?:@2x)?\.(?:json|png))?\?(.+)$")
 _PAREN_SEGMENT_RE = re.compile(r"[（(]([^()（）]+)[)）]")
-def _load_wiki_disaster_regexes() -> tuple[re.Pattern[str], re.Pattern[str]]:
-    """Load shared Wiki disaster title guard patterns from the single frontend/backend SSOT JSON."""
+def _load_wiki_guard_config() -> tuple[frozenset[str], tuple[str, ...]]:
+    """Load shared MediaWiki structural category/pageprops guard from the frontend/backend SSOT JSON."""
     ssot = Path(__file__).resolve().parent.parent / "pages" / "陪伴地图" / "js" / "wiki-guard-patterns.json"
-    zh_pat = r"空難|空难|事故|墜機|坠机|災難|灾难"
-    en_pat = r"\b(?:crash|disaster|accident)\b"
+    default_props = frozenset({"disambiguation"})
+    default_cats = (
+        "aviation accidents and incidents",
+        "airliner accidents and incidents",
+        "aviation disasters",
+        "railway accidents",
+        "maritime incidents",
+        "航空事故",
+        "空難",
+        "空难",
+        "消歧義",
+        "消歧义",
+    )
     try:
         if ssot.is_file():
             doc = json.loads(ssot.read_text(encoding="utf-8"))
             if isinstance(doc, Mapping):
-                zh_pat = str(doc.get("zh") or zh_pat)
-                en_pat = str(doc.get("en") or en_pat)
+                props = frozenset(
+                    str(p).strip().lower()
+                    for p in (doc.get("excluded_pageprops") or ())
+                    if str(p).strip()
+                )
+                cats = tuple(
+                    str(c).strip().lower()
+                    for c in (doc.get("excluded_categories") or ())
+                    if str(c).strip()
+                )
+                return props or default_props, cats or default_cats
     except Exception:
         pass
-    return re.compile(zh_pat), re.compile(en_pat, re.IGNORECASE)
+    return default_props, default_cats
 
 
-_WIKI_DISASTER_ZH_RE, _WIKI_DISASTER_EN_RE = _load_wiki_disaster_regexes()
+_WIKI_EXCLUDED_PAGEPROPS, _WIKI_EXCLUDED_CATEGORIES = _load_wiki_guard_config()
 
 
 def split_bilingual_wiki_query(raw_query: str) -> tuple[str, str]:
@@ -326,18 +346,30 @@ def split_bilingual_wiki_query(raw_query: str) -> tuple[str, str]:
     return zh_query, en_query
 
 
-def is_unrelated_disaster_title(title: str, raw_query: str = "") -> bool:
-    """Return True if ``title`` describes a disaster/accident/battle not requested by ``raw_query``."""
-    t = str(title or "").strip()
-    if not t:
+def is_excluded_wiki_page(page: Mapping[str, Any], raw_query: str = "") -> bool:
+    """Return True if MediaWiki structural metadata (pageprops / categories) marks a non-landmark page.
+
+    Relies on MediaWiki ``pageprops`` (disambiguation) and ``categories`` rather than title keyword
+    blacklists, so historic landmarks (e.g. Great Fire Monument, Battle Memorial) are never falsely dropped.
+    """
+    if not isinstance(page, Mapping):
         return False
-    is_disaster = bool(_WIKI_DISASTER_ZH_RE.search(t) or _WIKI_DISASTER_EN_RE.search(t))
-    if not is_disaster:
-        return False
-    q = str(raw_query or "").strip()
-    if q and (_WIKI_DISASTER_ZH_RE.search(q) or _WIKI_DISASTER_EN_RE.search(q)):
-        return False
-    return True
+    pprops = page.get("pageprops")
+    if isinstance(pprops, Mapping):
+        for prop_key in _WIKI_EXCLUDED_PAGEPROPS:
+            if prop_key in pprops:
+                return True
+    cats = page.get("categories")
+    if isinstance(cats, list) and cats:
+        q_low = str(raw_query or "").strip().lower()
+        for entry in cats:
+            c_title = str(entry.get("title") if isinstance(entry, Mapping) else entry or "").strip().lower()
+            if not c_title:
+                continue
+            for excl in _WIKI_EXCLUDED_CATEGORIES:
+                if excl in c_title and (not q_low or excl not in q_low):
+                    return True
+    return False
 
 
 def _extract_wiki_page_coords(page: Mapping[str, Any]) -> tuple[float, float] | None:
@@ -407,7 +439,7 @@ def select_best_wiki_page(
         if not title:
             continue
 
-        if mode != "curated" and is_unrelated_disaster_title(title, raw_query):
+        if mode != "curated" and is_excluded_wiki_page(page, raw_query):
             continue
 
         p_coords = _extract_wiki_page_coords(page)
@@ -3971,9 +4003,12 @@ class GeoGateway:
             endpoint = f"https://{lang}.wikipedia.org/w/api.php"
             params: dict[str, Any] = {
                 "action": "query",
-                "prop": "extracts|pageimages|info|coordinates",
+                "prop": "extracts|pageimages|info|coordinates|categories|pageprops",
                 "colimit": "max",
                 "coprimary": "primary",
+                "cllimit": "max",
+                "clshow": "!hidden",
+                "ppprop": "disambiguation",
                 "exintro": "1",
                 "explaintext": "1",
                 "exsentences": "3",

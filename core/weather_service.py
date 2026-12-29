@@ -6,11 +6,13 @@ IANA ZoneInfo local time, timezone diff calculation, and solar phase engine.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
-import time
 import math
+import re
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -18,6 +20,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import diagnostics
+from .city_seeds import CANONICAL_CITY_SEEDS
 from .coord_transform import haversine_km
 from .proxy_config import DEFAULT_PROXY_BYPASS_DOMAINS, http_get_bytes, normalize_bypass_domains
 from .world_models import WeatherInfo, utc_now_iso
@@ -28,8 +31,29 @@ HOST_WEATHER_MATCH_RADIUS_KM = 25.0
 OPEN_METEO_TIMEOUT_SECONDS = 6.0
 STALE_REAL_WEATHER_MAX_AGE_SECONDS = 3 * 3600  # keep recent real weather up to 3h on transient failure
 LOCATION_INVALIDATION_KM = 15.0
+_OPEN_METEO_CALL_CTX: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_open_meteo_call_ctx", default=None
+)
 
-# Static UTC offset fallback if host OS lacks tzdata for an uncommon zone.
+VALID_WEATHER_SYNC_MODES: frozenset[str] = frozenset({
+    "auto_match",
+    "follow_companion",
+    "open_meteo_only",
+})
+
+
+def normalize_weather_sync_mode(raw: Any) -> str:
+    val = str(raw or "auto_match").strip().lower()
+    if val in VALID_WEATHER_SYNC_MODES:
+        return val
+    if val in ("follow", "companion", "host", "always_companion"):
+        return "follow_companion"
+    if val in ("open_meteo", "local", "map_only", "independent"):
+        return "open_meteo_only"
+    return "auto_match"
+
+
+# Minimal UTC offset fallback ONLY when host OS lacks tzdata (ZoneInfo covers all 500+ IANA zones).
 _FALLBACK_TZ_OFFSETS: dict[str, tuple[float, str]] = {
     "Europe/\u0056ienna": (1.0, "CET"),
     "Europe/Zurich": (1.0, "CET"),
@@ -37,39 +61,40 @@ _FALLBACK_TZ_OFFSETS: dict[str, tuple[float, str]] = {
     "Europe/Berlin": (1.0, "CET"),
     "Europe/Rome": (1.0, "CET"),
     "Europe/Amsterdam": (1.0, "CET"),
-    "Europe/Madrid": (1.0, "CET"),
-    "Europe/Brussels": (1.0, "CET"),
-    "Europe/Prague": (1.0, "CET"),
-    "Europe/Warsaw": (1.0, "CET"),
-    "Europe/Budapest": (1.0, "CET"),
-    "Europe/Stockholm": (1.0, "CET"),
-    "Europe/Oslo": (1.0, "CET"),
-    "Europe/Copenhagen": (1.0, "CET"),
-    "Europe/Athens": (2.0, "EET"),
-    "Europe/Helsinki": (2.0, "EET"),
-    "Europe/Moscow": (3.0, "MSK"),
     "Europe/London": (0.0, "GMT"),
+    "Europe/Athens": (2.0, "EET"),
+    "Europe/Brussels": (1.0, "CET"),
+    "Europe/Budapest": (1.0, "CET"),
+    "Europe/Copenhagen": (1.0, "CET"),
     "Europe/Dublin": (0.0, "GMT"),
+    "Europe/Helsinki": (2.0, "EET"),
+    "Europe/Istanbul": (3.0, "+03"),
     "Europe/Lisbon": (0.0, "WET"),
+    "Europe/Madrid": (1.0, "CET"),
+    "Europe/Moscow": (3.0, "MSK"),
+    "Europe/Oslo": (1.0, "CET"),
+    "Europe/Prague": (1.0, "CET"),
+    "Europe/Stockholm": (1.0, "CET"),
+    "Europe/Warsaw": (1.0, "CET"),
+    "Atlantic/Reykjavik": (0.0, "GMT"),
+    "Africa/Cairo": (2.0, "EET"),
+    "Africa/Johannesburg": (2.0, "SAST"),
     "Asia/Shanghai": (8.0, "CST"),
     "Asia/Taipei": (8.0, "CST"),
     "Asia/Hong_Kong": (8.0, "HKT"),
     "Asia/Macau": (8.0, "CST"),
-    "Asia/Singapore": (8.0, "SGT"),
     "Asia/Tokyo": (9.0, "JST"),
     "Asia/Seoul": (9.0, "KST"),
-    "Asia/Bangkok": (7.0, "ICT"),
-    "Asia/Ho_Chi_Minh": (7.0, "ICT"),
-    "Asia/Jakarta": (7.0, "WIB"),
-    "Asia/Kolkata": (5.5, "IST"),
-    "Asia/Dubai": (4.0, "GST"),
+    "Asia/Singapore": (8.0, "SGT"),
+    "Asia/Bangkok": (7.0, "+07"),
+    "Asia/Dubai": (4.0, "+04"),
+    "Asia/Kuala_Lumpur": (8.0, "+08"),
     "America/New_York": (-5.0, "EST"),
     "America/Toronto": (-5.0, "EST"),
     "America/Chicago": (-6.0, "CST"),
-    "America/Denver": (-7.0, "MST"),
     "America/Los_Angeles": (-8.0, "PST"),
     "America/Vancouver": (-8.0, "PST"),
-    "America/Sao_Paulo": (-3.0, "BRT"),
+    "America/Argentina/Buenos_Aires": (-3.0, "-03"),
     "Australia/Sydney": (10.0, "AEST"),
     "Australia/Melbourne": (10.0, "AEST"),
     "Pacific/Auckland": (12.0, "NZST"),
@@ -106,219 +131,119 @@ _WMO_MAP: dict[int, tuple[str, str, str]] = {
     99: ("storm", "强雷暴", "storm"),
 }
 
-# Universal bilingual city aliases (coordinate <= 25 km matching is primary; aliases & IANA timezone are fallbacks)
-_CITY_CANONICAL_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("\u0076ienna", "wien", "\u7ef4\u4e5f\u7eb3"),
-    ("\u0073alzburg", "\u8428\u5c14\u8328\u5821"),
-    ("graz", "格拉茨"),
-    ("innsbruck", "因斯布鲁克"),
-    ("zurich", "zürich", "苏黎世"),
-    ("lisbon", "lisboa", "里斯本"),
-    ("geneva", "genève", "日内瓦"),
-    ("tokyo", "东京"),
-    ("kyoto", "京都"),
-    ("osaka", "大阪"),
-    ("yokohama", "横滨"),
-    ("sapporo", "札幌"),
-    ("fukuoka", "福冈"),
-    ("nagoya", "名古屋"),
-    ("kobe", "神户"),
-    ("nara", "奈良"),
-    ("paris", "巴黎"),
-    ("lyon", "里昂"),
-    ("marseille", "马赛"),
-    ("nice", "尼斯"),
-    ("london", "伦敦"),
-    ("edinburgh", "爱丁堡"),
-    ("dublin", "都柏林"),
-    ("berlin", "柏林"),
-    ("munich", "münchen", "慕尼黑"),
-    ("frankfurt", "法兰克福"),
-    ("hamburg", "汉堡"),
-    ("cologne", "köln", "科隆"),
-    ("rome", "roma", "罗马"),
-    ("milan", "milano", "米兰"),
-    ("venice", "venezia", "威尼斯"),
-    ("florence", "firenze", "佛罗伦萨"),
-    ("madrid", "马德里"),
-    ("barcelona", "巴塞罗那"),
-    ("prague", "praha", "布拉格"),
-    ("budapest", "布达佩斯"),
-    ("warsaw", "warszawa", "华沙"),
-    ("amsterdam", "阿姆斯特丹"),
-    ("brussels", "bruxelles", "布鲁塞尔"),
-    ("stockholm", "斯德哥尔摩"),
-    ("oslo", "奥斯陆"),
-    ("copenhagen", "københavn", "哥本哈根"),
-    ("helsinki", "赫尔辛基"),
-    ("athens", "雅典"),
-    ("moscow", "莫斯科"),
-    ("istanbul", "伊斯坦布尔"),
-    ("seoul", "首尔"),
-    ("busan", "釜山"),
-    ("new york", "nyc", "纽约"),
-    ("san francisco", "sf", "旧金山", "三藩市"),
-    ("los angeles", "la", "洛杉矶"),
-    ("chicago", "芝加哥"),
-    ("seattle", "西雅图"),
-    ("boston", "波士顿"),
-    ("washington", "washington dc", "华盛顿"),
-    ("toronto", "多伦多"),
-    ("vancouver", "温哥华"),
-    ("montreal", "montréal", "蒙特利尔"),
-    ("sydney", "悉尼"),
-    ("melbourne", "墨尔本"),
-    ("auckland", "奥克兰"),
-    ("bangkok", "曼谷"),
-    ("kuala lumpur", "吉隆坡"),
-    ("dubai", "迪拜"),
-    ("cairo", "开罗"),
-    ("shanghai", "上海"),
-    ("beijing", "北京"),
-    ("\u0078ian", "\u0078i'an", "\u0078i an", "\u897f\u5b89"),
-    ("hangzhou", "杭州"),
-    ("chengdu", "成都"),
-    ("shenzhen", "深圳"),
-    ("guangzhou", "广州"),
-    ("nanjing", "南京"),
-    ("suzhou", "苏州"),
-    ("wuhan", "武汉"),
-    ("chongqing", "重庆"),
-    ("tianjin", "天津"),
-    ("changsha", "长沙"),
-    ("zhengzhou", "郑州"),
-    ("jinan", "济南"),
-    ("qingdao", "青岛"),
-    ("xiamen", "厦门"),
-    ("fuzhou", "福州"),
-    ("hefei", "合肥"),
-    ("kunming", "昆明"),
-    ("harbin", "哈尔滨"),
-    ("dalian", "大连"),
-    ("shenyang", "沈阳"),
-    ("changchun", "长春"),
-    ("ningbo", "宁波"),
-    ("wuxi", "无锡"),
-    ("foshan", "佛山"),
-    ("dongguan", "东莞"),
-    ("zhuhai", "珠海"),
-    ("sanya", "三亚"),
-    ("lhasa", "拉萨"),
-    ("urumqi", "ürümqi", "乌鲁木齐"),
-    ("hong kong", "hongkong", "香港"),
-    ("macau", "macao", "澳门"),
-    ("taipei", "台北"),
-    ("singapore", "新加坡"),
+# Supplemental aliases & regional cities not already in ``core.city_seeds.CANONICAL_CITY_SEEDS``.
+# Format: (canonical_key, aliases_tuple, physical_tz, coords_or_None)
+_SUPPLEMENTAL_CITY_META: tuple[tuple[str, tuple[str, ...], str, tuple[float, float] | None], ...] = (
+    ("\u0076ienna", ("\u0076ienna", "wien", "\u7ef4\u4e5f\u7eb3"), "Europe/\u0056ienna", (48.2082, 16.3738)),
+    ("\u0073alzburg", ("\u0073alzburg", "\u8428\u5c14\u8328\u5821"), "Europe/\u0056ienna", (47.8095, 13.0550)),
+    ("\u0078ian", ("\u0078ian", "\u0078i'an", "\u0078i an", "\u897f\u5b89"), "Asia/Shanghai", (34.3416, 108.9398)),
+    ("graz", ("graz", "格拉茨"), "Europe/\u0056ienna", (47.0707, 15.4395)),
+    ("innsbruck", ("innsbruck", "因斯布鲁克"), "Europe/\u0056ienna", (47.2692, 11.4041)),
+    ("zurich", ("zürich",), "Europe/Zurich", None),
+    ("geneva", ("genève",), "Europe/Zurich", None),
+    ("lisbon", ("lisboa",), "Europe/Lisbon", None),
+    ("munich", ("münchen",), "Europe/Berlin", None),
+    ("rome", ("roma",), "Europe/Rome", None),
+    ("milan", ("milano",), "Europe/Rome", None),
+    ("venice", ("venezia",), "Europe/Rome", None),
+    ("florence", ("firenze",), "Europe/Rome", None),
+    ("prague", ("praha",), "Europe/Prague", None),
+    ("warsaw", ("warszawa",), "Europe/Warsaw", None),
+    ("brussels", ("bruxelles",), "Europe/Brussels", None),
+    ("copenhagen", ("københavn",), "Europe/Copenhagen", None),
+    ("san francisco", ("三藩市",), "America/Los_Angeles", None),
+    ("hong kong", ("hongkong",), "Asia/Hong_Kong", None),
+    ("macau", ("macao",), "Asia/Macau", None),
+    ("urumqi", ("ürümqi",), "Asia/Shanghai", None),
+    ("lyon", ("lyon", "里昂"), "Europe/Paris", (45.7640, 4.8357)),
+    ("marseille", ("marseille", "马赛"), "Europe/Paris", (43.2965, 5.3698)),
+    ("nice", ("nice", "尼斯"), "Europe/Paris", (43.7102, 7.2620)),
+    ("cologne", ("cologne", "köln", "科隆"), "Europe/Berlin", (50.9375, 6.9603)),
+    ("yokohama", ("yokohama", "横滨"), "Asia/Tokyo", (35.4437, 139.6380)),
+    ("nagoya", ("nagoya", "名古屋"), "Asia/Tokyo", (35.1815, 136.9066)),
+    ("kobe", ("kobe", "神户"), "Asia/Tokyo", (34.6901, 135.1955)),
+    ("nara", ("nara", "奈良"), "Asia/Tokyo", (34.6851, 135.8048)),
+    ("frankfurt", ("frankfurt", "法兰克福"), "Europe/Berlin", (50.1109, 8.6821)),
+    ("hamburg", ("hamburg", "汉堡"), "Europe/Berlin", (53.5511, 9.9937)),
+    ("moscow", ("moscow", "莫斯科"), "Europe/Moscow", (55.7558, 37.6173)),
+    ("washington", ("washington", "washington dc", "华盛顿"), "America/New_York", (38.9072, -77.0369)),
+    ("montreal", ("montreal", "montréal", "蒙特利尔"), "America/Toronto", (45.5017, -73.5673)),
+    ("wuxi", ("wuxi", "无锡"), "Asia/Shanghai", (31.4912, 120.3119)),
+    ("foshan", ("foshan", "佛山"), "Asia/Shanghai", (23.0215, 113.1214)),
+    ("dongguan", ("dongguan", "东莞"), "Asia/Shanghai", (23.0207, 113.7518)),
+    ("zhuhai", ("zhuhai", "珠海"), "Asia/Shanghai", (22.2710, 113.5767)),
+    ("sanya", ("sanya", "三亚"), "Asia/Shanghai", (18.2528, 109.5120)),
+    ("changchun", ("changchun", "长春"), "Asia/Shanghai", (43.8171, 125.3235)),
 )
 
-_CITY_TO_CANON: dict[str, str] = {
-    alias: group[0] for group in _CITY_CANONICAL_GROUPS for alias in group
-}
 
-# Canonical city -> physical IANA timezone (strictly physical geography, independent of display role_timezone_mode)
-_CANON_CITY_PHYSICAL_TZ: dict[str, str] = {
-    "\u0076ienna": "Europe/\u0056ienna",
-    "\u0073alzburg": "Europe/\u0056ienna",
-    "graz": "Europe/\u0056ienna",
-    "innsbruck": "Europe/\u0056ienna",
-    "zurich": "Europe/Zurich",
-    "geneva": "Europe/Zurich",
-    "lisbon": "Europe/Lisbon",
-    "tokyo": "Asia/Tokyo",
-    "kyoto": "Asia/Tokyo",
-    "osaka": "Asia/Tokyo",
-    "yokohama": "Asia/Tokyo",
-    "sapporo": "Asia/Tokyo",
-    "fukuoka": "Asia/Tokyo",
-    "nagoya": "Asia/Tokyo",
-    "kobe": "Asia/Tokyo",
-    "nara": "Asia/Tokyo",
-    "paris": "Europe/Paris",
-    "lyon": "Europe/Paris",
-    "marseille": "Europe/Paris",
-    "nice": "Europe/Paris",
-    "london": "Europe/London",
-    "edinburgh": "Europe/London",
-    "dublin": "Europe/Dublin",
-    "berlin": "Europe/Berlin",
-    "munich": "Europe/Berlin",
-    "frankfurt": "Europe/Berlin",
-    "hamburg": "Europe/Berlin",
-    "cologne": "Europe/Berlin",
-    "rome": "Europe/Rome",
-    "milan": "Europe/Rome",
-    "venice": "Europe/Rome",
-    "florence": "Europe/Rome",
-    "madrid": "Europe/Madrid",
-    "barcelona": "Europe/Madrid",
-    "prague": "Europe/Prague",
-    "budapest": "Europe/Budapest",
-    "warsaw": "Europe/Warsaw",
-    "amsterdam": "Europe/Amsterdam",
-    "brussels": "Europe/Brussels",
-    "stockholm": "Europe/Stockholm",
-    "oslo": "Europe/Oslo",
-    "copenhagen": "Europe/Copenhagen",
-    "helsinki": "Europe/Helsinki",
-    "athens": "Europe/Athens",
-    "moscow": "Europe/Moscow",
-    "istanbul": "Europe/Istanbul",
-    "seoul": "Asia/Seoul",
-    "busan": "Asia/Seoul",
-    "new york": "America/New_York",
-    "boston": "America/New_York",
-    "washington": "America/New_York",
-    "toronto": "America/Toronto",
-    "montreal": "America/Toronto",
-    "chicago": "America/Chicago",
-    "san francisco": "America/Los_Angeles",
-    "los angeles": "America/Los_Angeles",
-    "seattle": "America/Los_Angeles",
-    "vancouver": "America/Vancouver",
-    "sydney": "Australia/Sydney",
-    "melbourne": "Australia/Melbourne",
-    "auckland": "Pacific/Auckland",
-    "bangkok": "Asia/Bangkok",
-    "kuala lumpur": "Asia/Kuala_Lumpur",
-    "singapore": "Asia/Singapore",
-    "dubai": "Asia/Dubai",
-    "cairo": "Africa/Cairo",
-    "hong kong": "Asia/Hong_Kong",
-    "macau": "Asia/Macau",
-    "taipei": "Asia/Taipei",
-    "shanghai": "Asia/Shanghai",
-    "beijing": "Asia/Shanghai",
-    "\u0078ian": "Asia/Shanghai",
-    "hangzhou": "Asia/Shanghai",
-    "chengdu": "Asia/Shanghai",
-    "shenzhen": "Asia/Shanghai",
-    "guangzhou": "Asia/Shanghai",
-    "nanjing": "Asia/Shanghai",
-    "suzhou": "Asia/Shanghai",
-    "wuhan": "Asia/Shanghai",
-    "chongqing": "Asia/Shanghai",
-    "tianjin": "Asia/Shanghai",
-    "changsha": "Asia/Shanghai",
-    "zhengzhou": "Asia/Shanghai",
-    "jinan": "Asia/Shanghai",
-    "qingdao": "Asia/Shanghai",
-    "xiamen": "Asia/Shanghai",
-    "fuzhou": "Asia/Shanghai",
-    "hefei": "Asia/Shanghai",
-    "kunming": "Asia/Shanghai",
-    "harbin": "Asia/Shanghai",
-    "dalian": "Asia/Shanghai",
-    "shenyang": "Asia/Shanghai",
-    "changchun": "Asia/Shanghai",
-    "ningbo": "Asia/Shanghai",
-    "wuxi": "Asia/Shanghai",
-    "foshan": "Asia/Shanghai",
-    "dongguan": "Asia/Shanghai",
-    "zhuhai": "Asia/Shanghai",
-    "sanya": "Asia/Shanghai",
-    "lhasa": "Asia/Shanghai",
-    "urumqi": "Asia/Shanghai",
+def _build_city_weather_indices() -> tuple[dict[str, str], dict[str, str], dict[str, tuple[float, float]]]:
+    """Derive canonical city alias, physical timezone & coordinate indices from ``CANONICAL_CITY_SEEDS``."""
+    to_canon: dict[str, str] = {}
+    phys_tz: dict[str, str] = {}
+    coords: dict[str, tuple[float, float]] = {}
+
+    for seed in CANONICAL_CITY_SEEDS:
+        canon = seed.en.strip().lower()
+        if not canon:
+            continue
+        phys_tz[canon] = seed.timezone
+        coords[canon] = (float(seed.lat), float(seed.lng))
+        for raw_alias in (canon, seed.name.strip().lower(), seed.id.replace("_", " ").strip().lower(), *seed.worldpack_aliases):
+            alias = str(raw_alias or "").strip().lower()
+            if alias:
+                to_canon[alias] = canon
+                compact = alias.replace(" ", "")
+                if compact and compact not in to_canon:
+                    to_canon[compact] = canon
+
+    for canon, aliases, tz_name, pt in _SUPPLEMENTAL_CITY_META:
+        if tz_name and canon not in phys_tz:
+            phys_tz[canon] = tz_name
+        if pt is not None and canon not in coords:
+            coords[canon] = pt
+        to_canon.setdefault(canon, canon)
+        for alias in aliases:
+            a = alias.strip().lower()
+            if a:
+                to_canon[a] = canon
+                compact = a.replace("'", "").replace(" ", "")
+                if compact:
+                    to_canon.setdefault(compact, canon)
+    return to_canon, phys_tz, coords
+
+
+# Short ASCII city abbreviations MUST ONLY match exact whole-input strings (never substrings or
+# split tokens like "La Paz", "Manila", "Glasgow", "Lausanne", "Atlanta", "Orlando").
+_EXACT_ONLY_SHORT_ALIASES: dict[str, str] = {
+    "la": "los angeles",
+    "sf": "san francisco",
+    "nyc": "new york",
+    "la, ca": "los angeles",
+    "la, usa": "los angeles",
+    "sf, ca": "san francisco",
+    "sf, usa": "san francisco",
+    "nyc, ny": "new york",
+    "nyc, usa": "new york",
 }
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+_CITY_TO_CANON, _CANON_CITY_PHYSICAL_TZ, _CANON_CITY_COORDS = _build_city_weather_indices()
+_KNOWN_CITY_ALIASES_BY_LEN: tuple[tuple[str, str], ...] = tuple(
+    sorted(
+        (
+            (alias, canon)
+            for alias, canon in _CITY_TO_CANON.items()
+            if (len(alias) >= 4 if alias.isascii() else len(alias) >= 2)
+        ),
+        key=lambda kv: len(kv[0]),
+        reverse=True,
+    )
+)
+_CN_PROVINCE_PREFIX_RE = re.compile(
+    r"^(?:中国|中华人民共和国)?(?:[\u4e00-\u9fff]{2,5}(?:省|自治区|特别行政区))+"
+)
+_CN_ADMIN_SUFFIXES: tuple[str, ...] = ("市中心", "市区", "新区", "特别行政区", "自治区", "自治州", "市", "区", "县")
 
 
 def infer_physical_timezone(
@@ -331,12 +256,27 @@ def infer_physical_timezone(
     """Resolve the physical IANA timezone of a city/coordinate (never affected by ``role_timezone_mode``)."""
     raw_city = str(city or "").strip().lower()
     if raw_city:
-        canon = _CITY_TO_CANON.get(raw_city) or _CITY_TO_CANON.get(raw_city.rstrip("市"))
+        candidate_tz = ""
+        canon = (
+            _EXACT_ONLY_SHORT_ALIASES.get(raw_city)
+            or _CITY_TO_CANON.get(raw_city)
+            or _CITY_TO_CANON.get(raw_city.rstrip("市"))
+        )
         if canon and canon in _CANON_CITY_PHYSICAL_TZ:
-            return _CANON_CITY_PHYSICAL_TZ[canon]
-        for alias, target_canon in _CITY_TO_CANON.items():
-            if len(alias) >= 2 and alias in raw_city and target_canon in _CANON_CITY_PHYSICAL_TZ:
-                return _CANON_CITY_PHYSICAL_TZ[target_canon]
+            candidate_tz = _CANON_CITY_PHYSICAL_TZ[canon]
+        else:
+            for alias, target_canon in _KNOWN_CITY_ALIASES_BY_LEN:
+                if target_canon not in _CANON_CITY_PHYSICAL_TZ:
+                    continue
+                if alias.isascii():
+                    if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", raw_city):
+                        candidate_tz = _CANON_CITY_PHYSICAL_TZ[target_canon]
+                        break
+                elif alias in raw_city:
+                    candidate_tz = _CANON_CITY_PHYSICAL_TZ[target_canon]
+                    break
+        if candidate_tz and is_timezone_physically_consistent(candidate_tz, lat=lat, lng=lng):
+            return candidate_tz
     if lat is not None and lng is not None:
         try:
             la = float(lat)
@@ -355,12 +295,23 @@ def infer_physical_timezone(
                         return "Europe/\u0056ienna"
                     return "Europe/Berlin"
                 return "Europe/Athens"
-            if 18.0 <= la <= 54.0 and 73.0 <= lo <= 135.5:
-                return "Asia/Shanghai"
-            if 24.0 <= la <= 46.0 and 129.0 <= lo <= 146.0:
-                return "Asia/Tokyo"
-            if 33.0 <= la <= 39.0 and 124.5 <= lo <= 130.5:
+            # Narrower East Asian peninsulas/islands BEFORE China mainland to prevent overlap
+            if 33.0 <= la <= 38.7 and 124.5 <= lo <= 129.6:
                 return "Asia/Seoul"
+            if (
+                (24.0 <= la <= 39.0 and 129.6 < lo <= 146.0)
+                or (39.0 < la <= 46.0 and 136.0 <= lo <= 146.0)
+                or (24.0 <= la <= 28.5 and 123.5 <= lo <= 129.6)
+            ):
+                return "Asia/Tokyo"
+            if (
+                (22.0 <= la <= 53.5 and 97.5 <= lo <= 135.1)
+                or (18.0 <= la < 22.0 and 108.5 <= lo <= 122.0)
+                or (21.2 <= la < 22.0 and 99.5 <= lo < 104.5)
+                or (28.4 <= la <= 49.5 and 86.0 <= lo < 97.5)
+                or (30.0 <= la <= 49.5 and 73.5 <= lo < 86.0)
+            ):
+                return "Asia/Shanghai"
             if 24.0 <= la <= 50.0 and -125.0 <= lo <= -66.0:
                 if lo <= -114.0:
                     return "America/Los_Angeles"
@@ -527,26 +478,86 @@ def wmo_code_to_meta(weather_code: int) -> tuple[str, str, str]:
     return ("clear", "晴朗", "sun")
 
 
+def _lookup_city_token(token: str, *, allow_exact_short: bool = False) -> str:
+    compact = token.replace("’", "'").replace("`", "'").replace("-", " ").strip()
+    if not compact:
+        return ""
+    if allow_exact_short and compact in _EXACT_ONLY_SHORT_ALIASES:
+        return _EXACT_ONLY_SHORT_ALIASES[compact]
+    if compact in _CITY_TO_CANON:
+        return _CITY_TO_CANON[compact]
+    for suffix in _CN_ADMIN_SUFFIXES:
+        if compact.endswith(suffix) and len(compact) > len(suffix) + 1:
+            trimmed = compact[: -len(suffix)].strip()
+            if trimmed in _CITY_TO_CANON:
+                return _CITY_TO_CANON[trimmed]
+    alnum = compact.replace("'", "").replace(" ", "")
+    if alnum in _CITY_TO_CANON:
+        return _CITY_TO_CANON[alnum]
+    return ""
+
+
 def _normalize_weather_city(raw: str | None) -> str:
+    """Normalize single or compound city strings (e.g. '浙江省杭州市西湖区', '中国·上海', 'Switzerland, Zurich')."""
     txt = str(raw or "").strip().lower()
     if not txt:
         return ""
-    # Strip trailing country/region qualifiers like "Zurich, Switzerland" or "苏黎世 · 瑞士"
-    for sep in (",", "，", "·", "/"):
-        if sep in txt:
-            head = txt.split(sep, 1)[0].strip()
-            if head:
-                txt = head
-    for suffix in ("市中心", "市区", "市", "特别行政区", "自治区", "自治州"):
-        if txt.endswith(suffix) and len(txt) > len(suffix) + 1:
-            txt = txt[: -len(suffix)].strip()
-    compact = txt.replace("’", "'").replace("`", "'").replace("-", " ").strip()
-    if compact in _CITY_TO_CANON:
-        return _CITY_TO_CANON[compact]
-    alnum_compact = compact.replace("'", "").replace(" ", "")
-    if alnum_compact in _CITY_TO_CANON:
-        return _CITY_TO_CANON[alnum_compact]
-    return _CITY_TO_CANON.get(txt, compact)
+    # Fast direct lookup (including exact whole-string short aliases like "LA" / "SF" / "NYC")
+    direct = _lookup_city_token(txt, allow_exact_short=True)
+    if direct:
+        return direct
+
+    # Split compound strings on punctuation delimiters first (preserving multi-word ASCII cities
+    # like "La Paz", "New York", "San Francisco"); only split whitespace inside CJK segments
+    # such as "上海 浦东新区".
+    raw_segments = [seg.strip() for seg in re.split(r"[,，·/|•]+", txt) if seg.strip()]
+    segments: list[str] = []
+    for seg in raw_segments:
+        segments.append(seg)
+        if _HAS_CJK_RE.search(seg) and re.search(r"\s+", seg):
+            segments.extend(part for part in seg.split() if part)
+    for seg in segments:
+        hit = _lookup_city_token(seg, allow_exact_short=False)
+        if hit:
+            return hit
+        stripped_prov = _CN_PROVINCE_PREFIX_RE.sub("", seg).strip()
+        if stripped_prov and stripped_prov != seg:
+            hit2 = _lookup_city_token(stripped_prov, allow_exact_short=False)
+            if hit2:
+                return hit2
+
+    # Compound Chinese address without separators: e.g. "浙江省杭州市西湖区" / "北京市朝阳区" / "上海市浦东新区"
+    stripped_full = _CN_PROVINCE_PREFIX_RE.sub("", txt).strip()
+    for probe in (stripped_full, txt):
+        if not probe:
+            continue
+        # Extract explicit "...市" prefix before district (e.g. "杭州市西湖区" -> "杭州")
+        m_city = re.search(r"([\u4e00-\u9fff]{2,6}?)市", probe)
+        if m_city:
+            hit_m = _lookup_city_token(m_city.group(1), allow_exact_short=False)
+            if hit_m:
+                return hit_m
+        for alias, canon in _KNOWN_CITY_ALIASES_BY_LEN:
+            if alias.isascii():
+                if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", probe):
+                    return canon
+            elif alias in probe:
+                return canon
+
+    # Fallback: preserve clean head token for custom/unknown cities
+    head = raw_segments[0] if raw_segments else txt
+    for suffix in _CN_ADMIN_SUFFIXES:
+        if head.endswith(suffix) and len(head) > len(suffix) + 1:
+            head = head[: -len(suffix)].strip()
+            break
+    return head.replace("’", "'").replace("`", "'").replace("-", " ").strip()
+
+
+def _canonical_city_coords(raw: str | None) -> tuple[float, float] | None:
+    canon = _normalize_weather_city(raw)
+    if canon and canon in _CANON_CITY_COORDS:
+        return _CANON_CITY_COORDS[canon]
+    return None
 
 
 def _iana_timezone_city(tz_name: str | None) -> str:
@@ -620,15 +631,30 @@ def _weather_location_matches(
     if host_coords is not None and place_coords is not None:
         return haversine_km(host_coords[0], host_coords[1], place_coords[0], place_coords[1]) <= max_distance_km
 
-    # Priority 2: normalized multilingual city alias match
+    # Priority 2: normalized multilingual/compound city alias match
     city = place_city or (home_city if is_home_city else "") or place_name
     norm_host = _normalize_weather_city(host_loc)
     norm_city = _normalize_weather_city(city)
     if norm_host and norm_city:
         if norm_host == norm_city:
             return True
+        # Priority 2b: when host snapshot omits lat/lng (e.g. private_companion snapshot_projection),
+        # check if host's known city center is within <= 25 km of the map's real place coordinates
+        # (matches e.g. host="上海" with place="陆家嘴" whose city label was empty/district-level,
+        # while still strictly rejecting Zurich vs Geneva at 224 km!).
+        if host_coords is None and place_coords is not None:
+            seed_coords = _canonical_city_coords(host_loc)
+            if seed_coords is not None:
+                if haversine_km(seed_coords[0], seed_coords[1], place_coords[0], place_coords[1]) <= max_distance_km:
+                    return True
         # Two explicit non-matching cities (e.g. Zurich vs Geneva sharing Europe/Zurich) must NOT match via timezone.
         return False
+
+    # Priority 2c: host has known city label and map place only has coordinates (no city text)
+    if host_coords is None and place_coords is not None and norm_host:
+        seed_coords = _canonical_city_coords(host_loc)
+        if seed_coords is not None:
+            return haversine_km(seed_coords[0], seed_coords[1], place_coords[0], place_coords[1]) <= max_distance_km
 
     # Priority 3: IANA timezone city fallback when one or both city labels are missing
     tz_place_city = _iana_timezone_city(place_timezone)
@@ -661,6 +687,15 @@ def _parse_observed_utc(raw: Any) -> datetime | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _ensure_utc(dt: datetime | None = None) -> datetime:
+    """Normalize optional naive/aware datetime to UTC (naive is treated as UTC, never local TZ)."""
+    if dt is None:
+        return datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
 
 
@@ -709,19 +744,26 @@ def weather_info_from_host_snapshot(
     tz_name: str = "Asia/Shanghai",
     now_utc: datetime | None = None,
     max_age_seconds: float = HOST_WEATHER_MAX_AGE_SECONDS,
+    sync_mode: str = "auto_match",
 ) -> WeatherInfo | None:
     """Convert a fresh, location-matched host weather snapshot into ``WeatherInfo``.
 
-    Matches primarily by ``<= 25 km`` coordinate proximity, falling back to normalized
-    multilingual city aliases and IANA timezone city names. Honors host ``valid_until``
-    capped at 90 minutes (``5400 s``) so live cottage weather is never discarded prematurely.
+    ``sync_mode`` controls matching policy:
+      - ``open_meteo_only``: never adopt host weather (map fetches Open-Meteo directly).
+      - ``follow_companion``: adopt any fresh valid host weather from Companion regardless of city name.
+      - ``auto_match`` (default): match by ``<= 25 km`` coordinate proximity (incl. canonical city
+        seed coordinates when host omits ``lat``/``lng``), normalized compound Chinese/bilingual city
+        aliases, or IANA timezone city fallback.
     """
+    eff_mode = normalize_weather_sync_mode(sync_mode)
+    if eff_mode == "open_meteo_only":
+        return None
     if not isinstance(host_weather, Mapping) or not host_weather:
         return None
     raw_temp = host_weather.get("temperature_c")
     if raw_temp is None:
         raw_temp = host_weather.get("temp_c")
-    if raw_temp is None:
+    if raw_temp is None or isinstance(raw_temp, bool):
         return None
     try:
         temp_c = round(float(raw_temp), 1)
@@ -750,7 +792,7 @@ def weather_info_from_host_snapshot(
     if raw_wmo is None and not raw_code and not condition:
         return None
 
-    eff_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    eff_now = _ensure_utc(now_utc)
     obs_raw = (
         host_weather.get("observed_at")
         or host_weather.get("fetched_at")
@@ -779,21 +821,22 @@ def weather_info_from_host_snapshot(
     host_coords = _extract_host_weather_coords(host_weather)
     place_coords = _extract_finite_coords(place_lat, place_lng)
     station = str(host_weather.get("geo_place_id") or "").strip()
-    if station and place_id and station != place_id:
-        return None
-    if not (station and station == place_id) and not _weather_location_matches(
-        host_loc,
-        place_city=place_city,
-        place_name=place_name,
-        place_id=place_id,
-        place_timezone=place_timezone,
-        host_timezone=host_tz,
-        home_city=home_city,
-        is_home_city=is_home_city,
-        host_coords=host_coords,
-        place_coords=place_coords,
-    ):
-        return None
+    if eff_mode != "follow_companion":
+        if station and place_id and station != place_id:
+            return None
+        if not (station and station == place_id) and not _weather_location_matches(
+            host_loc,
+            place_city=place_city,
+            place_name=place_name,
+            place_id=place_id,
+            place_timezone=place_timezone,
+            host_timezone=host_tz,
+            home_city=home_city,
+            is_home_city=is_home_city,
+            host_coords=host_coords,
+            place_coords=place_coords,
+        ):
+            return None
 
     code, icon, resolved_wmo, resolved_adv = _classify_host_weather_condition(
         condition,
@@ -842,6 +885,158 @@ def weather_info_from_host_snapshot(
     )
 
 
+def diagnose_host_weather_match(
+    host_weather: Mapping[str, Any] | None,
+    *,
+    place_city: str = "",
+    place_name: str = "",
+    place_id: str = "",
+    place_timezone: str = "",
+    place_lat: float | None = None,
+    place_lng: float | None = None,
+    home_city: str = "",
+    is_home_city: bool = False,
+    tz_name: str = "Asia/Shanghai",
+    now_utc: datetime | None = None,
+    max_age_seconds: float = HOST_WEATHER_MAX_AGE_SECONDS,
+    sync_mode: str = "auto_match",
+    world_mode: str = "real",
+) -> dict[str, Any]:
+    """Explain exactly why host weather matched or was skipped (for UI Weather Sync diagnostics)."""
+    eff_mode = normalize_weather_sync_mode(sync_mode)
+    map_city = str(place_city or home_city or place_name or "").strip()
+    base: dict[str, Any] = {
+        "matched": False,
+        "code": "no_host_weather",
+        "sync_mode": eff_mode,
+        "host_location": "",
+        "host_provider": "",
+        "host_condition": "",
+        "host_temperature_c": None,
+        "host_observed_at": "",
+        "host_age_minutes": None,
+        "distance_km": None,
+        "map_city": map_city,
+        "reason_zh": "",
+    }
+    if world_mode != "real":
+        base["code"] = "virtual_world"
+        base["reason_zh"] = "当前为虚拟/手绘世界，天气按世界本地气候独立演进。"
+        return base
+    if eff_mode == "open_meteo_only":
+        base["code"] = "sync_mode_open_meteo_only"
+        base["reason_zh"] = "当前已设为「仅用地图独立实时天气（Open-Meteo）」，未采用陪伴小屋天气。"
+        return base
+    if not isinstance(host_weather, Mapping) or not host_weather:
+        base["code"] = "no_host_weather"
+        base["reason_zh"] = "陪伴小屋尚未产生本轮实况天气缓存（请在陪伴小屋「感知 → 天气」检查城市配置或点一次刷新，再点此处「立即同步」）。"
+        return base
+
+    host_loc = str(host_weather.get("location_name") or host_weather.get("city") or "").strip()
+    host_prov = str(host_weather.get("provider") or "").strip()
+    host_cond = str(host_weather.get("condition") or host_weather.get("weather_label") or host_weather.get("text") or "").strip()
+    raw_temp = host_weather.get("temperature_c") if host_weather.get("temperature_c") is not None else host_weather.get("temp_c")
+    temp_val: float | None = None
+    try:
+        if raw_temp is not None and not isinstance(raw_temp, bool):
+            t_f = round(float(raw_temp), 1)
+            if math.isfinite(t_f) and -90.0 <= t_f <= 65.0:
+                temp_val = t_f
+    except (TypeError, ValueError):
+        temp_val = None
+
+    eff_now = _ensure_utc(now_utc)
+    obs_raw = host_weather.get("observed_at") or host_weather.get("fetched_at") or host_weather.get("updated_at")
+    obs_dt = _parse_observed_utc(obs_raw)
+    age_min: int | None = None
+    if obs_dt is not None:
+        age_min = max(0, int(round((eff_now - obs_dt).total_seconds() / 60.0)))
+
+    host_coords = _extract_host_weather_coords(host_weather) or _canonical_city_coords(host_loc)
+    place_coords = _extract_finite_coords(place_lat, place_lng)
+    dist_km: float | None = None
+    if host_coords is not None and place_coords is not None:
+        dist_km = round(haversine_km(host_coords[0], host_coords[1], place_coords[0], place_coords[1]), 1)
+
+    base.update({
+        "host_location": host_loc,
+        "host_provider": host_prov,
+        "host_condition": host_cond,
+        "host_temperature_c": temp_val,
+        "host_observed_at": obs_dt.isoformat(timespec="seconds") if obs_dt else "",
+        "host_age_minutes": age_min,
+        "distance_km": dist_km,
+    })
+
+    raw_wmo = normalize_wmo_weather_code(
+        host_weather.get("weather_code")
+        if host_weather.get("weather_code") is not None
+        else host_weather.get("wmo_code")
+    )
+    raw_code = str(
+        host_weather.get("code")
+        or host_weather.get("condition_code")
+        or host_weather.get("condition_group")
+        or ""
+    ).strip()
+
+    if temp_val is None or obs_dt is None or (raw_wmo is None and not raw_code and not host_cond):
+        base["code"] = "invalid_payload"
+        base["reason_zh"] = "陪伴小屋返回的天气快照缺少气温、天气状况或观测时间，已回退到地图独立天气。"
+        return base
+
+    eff_max_age = min(HOST_WEATHER_MAX_AGE_SECONDS, max(60.0, float(max_age_seconds)))
+    cap_deadline = obs_dt + timedelta(seconds=eff_max_age)
+    host_valid_dt = _parse_observed_utc(host_weather.get("valid_until") or host_weather.get("expires_at"))
+    eff_valid_until = min(host_valid_dt, cap_deadline) if host_valid_dt is not None else cap_deadline
+    if (eff_now - obs_dt).total_seconds() < -120.0 or eff_now >= eff_valid_until:
+        base["code"] = "host_weather_stale"
+        base["reason_zh"] = f"陪伴小屋的天气缓存已过期（约 {age_min or 0} 分钟前，上限 {int(eff_max_age // 60)} 分钟），已自动改用地图实时天气。"
+        return base
+
+    resolved = weather_info_from_host_snapshot(
+        host_weather,
+        place_city=place_city,
+        place_name=place_name,
+        place_id=place_id,
+        place_timezone=place_timezone,
+        place_lat=place_lat,
+        place_lng=place_lng,
+        home_city=home_city,
+        is_home_city=is_home_city,
+        tz_name=tz_name,
+        now_utc=eff_now,
+        max_age_seconds=max_age_seconds,
+        sync_mode=eff_mode,
+    )
+    if resolved is not None:
+        base["matched"] = True
+        base["code"] = "matched"
+        prov_label = f"（来源：{host_prov}）" if host_prov else ""
+        if eff_mode == "follow_companion":
+            base["reason_zh"] = f"已按「始终跟随陪伴天气」同步小屋实况：{host_loc or '当前位置'} {resolved.condition} {resolved.temperature_c:g}°C{prov_label}。"
+        else:
+            base["reason_zh"] = f"城市与坐标匹配成功，已与陪伴小屋天气保持同源：{host_loc or map_city} {resolved.condition} {resolved.temperature_c:g}°C{prov_label}。"
+        return base
+
+    station = str(host_weather.get("geo_place_id") or "").strip()
+    if eff_mode != "follow_companion" and station and place_id and station != place_id:
+        base["code"] = "station_mismatch"
+        base["reason_zh"] = (
+            f"陪伴小屋天气绑定地点标识（{station}）与地图当前地点（{place_id}）不一致，"
+            "智能匹配模式未跨地点覆盖；若希望地图直接跟随小屋天气，请切换为「始终跟随陪伴天气」。"
+        )
+        return base
+
+    base["code"] = "city_mismatch"
+    dist_note = f"（相距约 {dist_km:g} km）" if dist_km is not None else ""
+    base["reason_zh"] = (
+        f"陪伴小屋天气所在城市为「{host_loc or '未标注'}」，地图当前地点为「{map_city or '未标注'}」{dist_note}，"
+        "智能匹配模式未跨城覆盖；若希望地图直接显示陪伴小屋的天气，请将同步策略切换为「始终跟随陪伴天气」。"
+    )
+    return base
+
+
 def is_valid_timezone(tz_name: str | None) -> bool:
     """Return True iff *tz_name* is a known valid IANA timezone (without silently falling back)."""
     name = str(tz_name or "").strip()
@@ -885,6 +1080,7 @@ def get_local_time_info(
         "timezone": canonical_tz,
         "local_dt": local_dt,
         "local_iso": local_dt.isoformat(timespec="seconds"),
+        "hhmm": local_dt.strftime("%H:%M"),
         "local_time_label": f"{local_dt.strftime('%H:%M')} {tz_abbr}",
         "local_time_paren": f"{local_dt.strftime('%H:%M')} ({tz_abbr})",
         "local_hour": local_dt.hour,
@@ -976,6 +1172,8 @@ class WeatherService:
         self._backoff_until_utc: datetime | None = None
         self._revision = 0
         self._generation = 0
+        self._key_generations: dict[str, int] = {}
+        self._key_coords: dict[str, tuple[float, float]] = {}
 
     def set_proxy_config(
         self,
@@ -998,18 +1196,54 @@ class WeatherService:
         with self._weather_lock:
             self._revision += 1
 
-    def invalidate_all(self) -> None:
+    def invalidate_active_cache(self) -> None:
+        """Clear hot weather cache and backoff while retaining ``_last_real_cache`` for transient failover."""
         with self._weather_lock:
             self._cache.clear()
-            self._last_real_cache.clear()
+            self._key_generations.clear()
+            self._key_coords.clear()
             self._rate_limit_streak = 0
             self._backoff_until_utc = None
             self._revision += 1
             self._generation += 1
 
+    def invalidate_all(self) -> None:
+        with self._weather_lock:
+            self._cache.clear()
+            self._last_real_cache.clear()
+            self._key_generations.clear()
+            self._key_coords.clear()
+            self._rate_limit_streak = 0
+            self._backoff_until_utc = None
+            self._revision += 1
+            self._generation += 1
+
+    def _bump_key_generation_locked(self, key: str) -> int:
+        if len(self._key_generations) >= 512 and key not in self._key_generations:
+            self._key_generations.pop(next(iter(self._key_generations)))
+        nxt = self._key_generations.get(key, 0) + 1
+        self._key_generations[key] = nxt
+        return nxt
+
+    def _track_key_coords_locked(
+        self, key: str, lat: float, lng: float, *, force_bump: bool = False
+    ) -> int:
+        prev = self._key_coords.get(key)
+        moved_far = prev is not None and haversine_km(prev[0], prev[1], lat, lng) > self.invalidation_km
+        if len(self._key_coords) >= 512 and key not in self._key_coords:
+            self._key_coords.pop(next(iter(self._key_coords)))
+        self._key_coords[key] = (lat, lng)
+        if force_bump or moved_far:
+            return self._bump_key_generation_locked(key)
+        return self._key_generations.get(key, 0)
+
     def _get_recent_real_cached(
         self, key: str, lat: float, lng: float, now: datetime
     ) -> WeatherInfo | None:
+        # Transient failover intentionally uses the broader metro match radius (25 km)
+        # compared to the hot-cache freshness radius (`self.invalidation_km` = 15 km),
+        # so short intra-city moves during an Open-Meteo outage degrade to stale real
+        # observations instead of synthetic offline fallback.
         with self._weather_lock:
             entry = self._last_real_cache.get(key)
             if entry is None:
@@ -1035,9 +1269,11 @@ class WeatherService:
             now = now_utc or datetime.now(timezone.utc)
             if now.tzinfo is None:
                 now = now.replace(tzinfo=timezone.utc)
-            if (time.monotonic() >= entry.expires_monotonic or (expiry and now >= expiry)
-                    or haversine_km(entry.lat, entry.lng, lat, lng) > self.invalidation_km):
+            moved_far = haversine_km(entry.lat, entry.lng, lat, lng) > self.invalidation_km
+            if time.monotonic() >= entry.expires_monotonic or (expiry and now >= expiry) or moved_far:
                 self._cache.pop(key, None)
+                if moved_far:
+                    self._bump_key_generation_locked(key)
                 self._revision += 1
                 return None
             return entry.weather
@@ -1045,27 +1281,43 @@ class WeatherService:
     def _store(
         self, key: str, lat: float, lng: float, weather: WeatherInfo,
         now: datetime, generation: int, *, retry_soon: bool = False, retry_after_seconds: float = 0.0,
+        key_generation: int | None = None,
     ) -> WeatherInfo:
         if retry_after_seconds > 0:
             lifetime = min(self.ttl_seconds, max(60.0, float(retry_after_seconds)))
         else:
             lifetime = min(self.ttl_seconds, 60) if retry_soon else self.ttl_seconds
         observed = _parse_observed_utc(weather.fetched_at) if weather.source != "fallback" else now
-        deadline = min(now, observed or now) + timedelta(seconds=lifetime)
+        if weather.source == "open-meteo:stale_cache":
+            deadline = now + timedelta(seconds=lifetime)
+        else:
+            deadline = min(now, observed or now) + timedelta(seconds=lifetime)
         stored = replace(
             weather, fetched_at=(observed or now).isoformat(timespec="seconds"),
             valid_until=deadline.isoformat(timespec="seconds"),
         )
         with self._weather_lock:
-            if self._generation == generation and deadline > now:
+            key_ok = key_generation is None or self._key_generations.get(key, 0) == key_generation
+            if self._generation == generation and key_ok and deadline > now:
                 prior = self._cache.get(key)
-                if prior and prior.weather.fetched_at > stored.fetched_at:
-                    return weather_for_phase(prior.weather, stored.solar_phase)
+                if prior is not None and haversine_km(prior.lat, prior.lng, lat, lng) <= self.invalidation_km:
+                    prior_is_fb = str(prior.weather.source or "").strip().lower() == "fallback"
+                    stored_is_fb = str(stored.source or "").strip().lower() == "fallback"
+                    if not prior_is_fb and stored_is_fb and prior.expires_monotonic > time.monotonic():
+                        return weather_for_phase(prior.weather, stored.solar_phase)
+                    if not (prior_is_fb and not stored_is_fb):
+                        prior_dt = _parse_observed_utc(prior.weather.fetched_at)
+                        stored_dt = _parse_observed_utc(stored.fetched_at)
+                        if prior_dt is not None and stored_dt is not None and prior_dt > stored_dt:
+                            return weather_for_phase(prior.weather, stored.solar_phase)
                 if len(self._cache) >= 256 and key not in self._cache:
                     self._cache.pop(next(iter(self._cache)))
                 self._cache[key] = _WeatherCacheEntry(
                     lat, lng, stored, time.monotonic() + (deadline - now).total_seconds(),
                 )
+                if len(self._key_coords) >= 512 and key not in self._key_coords:
+                    self._key_coords.pop(next(iter(self._key_coords)))
+                self._key_coords[key] = (lat, lng)
                 if stored.source == "open-meteo":
                     if len(self._last_real_cache) >= 256 and key not in self._last_real_cache:
                         self._last_real_cache.pop(next(iter(self._last_real_cache)))
@@ -1125,11 +1377,21 @@ class WeatherService:
         now = now_utc or datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
-        generation = self._generation
         if not force_refresh:
             cached = self._get_cached(cache_key, lat, lng, now)
             if cached is not None:
                 return weather_for_phase(cached, solar_phase)
+            with self._weather_lock:
+                generation = self._generation
+                key_generation = self._track_key_coords_locked(cache_key, lat, lng, force_bump=False)
+        else:
+            with self._weather_lock:
+                generation = self._generation
+                existing = self._cache.get(cache_key)
+                if existing is not None and haversine_km(existing.lat, existing.lng, lat, lng) > self.invalidation_km:
+                    self._cache.pop(cache_key, None)
+                    self._revision += 1
+                key_generation = self._track_key_coords_locked(cache_key, lat, lng, force_bump=True)
 
         online = world_mode != "custom" and not self.offline_only
         fetched: WeatherInfo | None = None
@@ -1157,14 +1419,13 @@ class WeatherService:
         if not is_fresh_real:
             stale_real = (
                 self._get_recent_real_cached(cache_key, lat, lng, now)
-                if (online and not force_refresh)
+                if online
                 else None
             )
             if stale_real is not None:
                 fetched = replace(
                     weather_for_phase(stale_real, solar_phase),
                     source="open-meteo:stale_cache",
-                    fetched_at=now.isoformat(timespec="seconds"),
                 )
                 retry_soon = True
             else:
@@ -1176,6 +1437,7 @@ class WeatherService:
         return self._store(
             cache_key, lat, lng, fetched, now, generation,
             retry_soon=retry_soon, retry_after_seconds=retry_after_s,
+            key_generation=key_generation,
         )
 
     async def _fetch_open_meteo_coalesced(
@@ -1225,13 +1487,13 @@ class WeatherService:
         *,
         now: datetime | None = None,
     ) -> tuple[WeatherInfo | None, float]:
-        self._last_http_retry_after = 0.0
-        self._active_fetch_now = now
+        call_ctx: dict[str, Any] = {"now": now, "retry_after": 0.0}
+        tok = _OPEN_METEO_CALL_CTX.set(call_ctx)
         try:
             weather = await self._fetch_open_meteo(lat, lng, solar_phase)
         finally:
-            self._active_fetch_now = None
-        return weather, float(getattr(self, "_last_http_retry_after", 0.0) or 0.0)
+            _OPEN_METEO_CALL_CTX.reset(tok)
+        return weather, float(call_ctx["retry_after"] or 0.0)
 
     def _record_rate_limit_backoff(self, retry_after_hint: float = 0.0, *, now: datetime | None = None) -> float:
         schedule = (120.0, 300.0, 900.0)
@@ -1272,11 +1534,13 @@ class WeatherService:
                 except (TypeError, ValueError, json.JSONDecodeError):
                     hint_s = 0.0
                 if status == 429 or hint_s > 0:
-                    self._last_http_retry_after = self._record_rate_limit_backoff(
-                        hint_s, now=getattr(self, "_active_fetch_now", None)
-                    )
+                    call_ctx = _OPEN_METEO_CALL_CTX.get()
+                    active_now = call_ctx.get("now") if isinstance(call_ctx, dict) else None
+                    cooldown = self._record_rate_limit_backoff(hint_s, now=active_now)
+                    if isinstance(call_ctx, dict):
+                        call_ctx["retry_after"] = cooldown
                     diagnostics.logger.debug(
-                        "Open-Meteo throttled (HTTP %s); backing off %.0fs", status, self._last_http_retry_after
+                        "Open-Meteo throttled (HTTP %s); backing off %.0fs", status, cooldown
                     )
                 return None
             if status != 200:
@@ -1333,7 +1597,6 @@ class WeatherService:
     ) -> WeatherInfo:
         """Deterministic seasonal/city weather profile (100% offline reproducible)."""
         month = local_dt.month
-        city_lower = (city or "").lower()
         seed_raw = f"{round(lat, 1)}:{round(lng, 1)}:{local_dt.strftime('%Y-%m-%d')}:{local_dt.hour // 3}"
         digest = int(hashlib.md5(seed_raw.encode("utf-8")).hexdigest()[:8], 16)
 

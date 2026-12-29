@@ -119,9 +119,10 @@ class SpatialHooksMixin(MapServiceBase):
         if lat is not None and abs(lat) <= 90 and lng is not None and world.mode == "real":
             distance = haversine_km(lat, lng, place.lat, place.lng)
         tz = self._resolve_role_display_timezone(place)
-        weather = self.weather_service.get_weather_sync(
-            lat=place.lat, lng=place.lng, tz_name=tz, city=place.city or place.name,
-            world_mode=world.mode, cache_key=f"{world.role_id}:{world.world_id}:{place.place_id}:{tz}",
+        weather = self._resolve_place_weather_sync(
+            world=world,
+            place=place,
+            eff_tz=tz,
         )
         return compute_weather_delta_care(
             user_weather=event.weather, role_weather=weather.to_dict(),
@@ -301,13 +302,18 @@ class SpatialHooksMixin(MapServiceBase):
                 if callable(host_resolver)
                 else None
             )
+            weather_key = (
+                self._weather_cache_key(world, current_place, role_tz)
+                if callable(getattr(self, "_weather_cache_key", None))
+                else f"{world.role_id}:{world.world_id}:{current_place.place_id}:{role_tz}"
+            )
             weather = host_w or self.weather_service.get_weather_sync(
                 lat=current_place.lat,
                 lng=current_place.lng,
                 tz_name=role_tz,
                 city=current_place.city or current_place.name,
                 world_mode=world.mode,
-                cache_key=f"{world.world_id}:{current_place.city or current_place.place_id}:{role_tz}",
+                cache_key=weather_key,
             )
         solar_phase = (
             str(weather.get("solar_phase") or "")
@@ -359,6 +365,42 @@ class SpatialHooksMixin(MapServiceBase):
             place=home_place,
         )
         payload.update(world_id=world.world_id, space_id=space.space_id if space else "")
+        # Honest confirmed receipt tracking: never claim synced=True when disabled, revoked, or revision <= 0!
+        confirmed_rev = 0
+        cottage_enabled = self._cottage_enabled()
+        status_fn = getattr(self, "_room_sync_status_fn", None)
+        live_status: Mapping[str, Any] | None = None
+        if callable(status_fn):
+            cap_granted = False
+            try:
+                st = status_fn(rid)
+                if isinstance(st, Mapping):
+                    live_status = st
+                    if st.get("capability_granted") is not False and st.get("enabled") is not False:
+                        cap_granted = True
+            except Exception:
+                cap_granted = False
+        else:
+            conn_fn = getattr(self, "_companion_connected_fn", None)
+            cap_granted = bool(conn_fn()) if callable(conn_fn) else False
+        if cottage_enabled and cap_granted:
+            owner = self.private_owner(rid)
+            if owner and space is not None:
+                try:
+                    confirmed_rev = int(
+                        self.storage.get_setting(f"cottage_revision:{owner}:{rid}:{world.world_id}:{space.space_id}", 0)
+                        or 0
+                    )
+                except (TypeError, ValueError):
+                    confirmed_rev = 0
+            if live_status is not None:
+                confirmed_rev = max(confirmed_rev, int(live_status.get("revision") or 0))
+        payload["confirmed_revision"] = confirmed_rev
+        payload["revision"] = confirmed_rev
+        payload["confirmed"] = bool(cottage_enabled and cap_granted and confirmed_rev > 0)
+        payload["synced"] = payload["confirmed"]
+        payload["capability_granted"] = bool(cap_granted)
+        payload["sync_scope"] = "house_style_only"
         return payload
 
     def _cottage_enabled(self) -> bool:
@@ -452,7 +494,39 @@ class SpatialHooksMixin(MapServiceBase):
                 if inspect.isawaitable(receipt):
                     receipt = await receipt
                 if receipt is True or (isinstance(receipt, Mapping) and receipt.get("synced") is True):
-                    state = "confirmed"
+                    rec_rev = (
+                        int(receipt.get("revision") or 0)
+                        if isinstance(receipt, Mapping) and type(receipt.get("revision")) is int
+                        else 0
+                    )
+                    status_fn = getattr(self, "_room_sync_status_fn", None)
+                    if rec_rev <= 0 and callable(status_fn):
+                        try:
+                            live_st = await asyncio.to_thread(status_fn, str(payload.get("role_id") or ""))
+                            if isinstance(live_st, Mapping) and type(live_st.get("revision")) is int:
+                                rec_rev = int(live_st["revision"])
+                        except Exception:
+                            pass
+                    if rec_rev > 0:
+                        owner = self.private_owner(payload.get("role_id") or "")
+                        wid = str(payload.get("world_id") or "")
+                        sp_id = str(payload.get("space_id") or "")
+                        if owner and wid and sp_id:
+                            await asyncio.to_thread(
+                                self.storage.save_setting,
+                                f"cottage_revision:{owner}:{payload.get('role_id')}:{wid}:{sp_id}",
+                                rec_rev,
+                            )
+                        payload["confirmed_revision"] = rec_rev
+                        payload["revision"] = rec_rev
+                        payload["confirmed"] = True
+                        payload["synced"] = True
+                        state = "confirmed"
+                    elif not callable(status_fn):
+                        # Pure legacy bool-only hook without revision status channel
+                        state = "confirmed"
+                    else:
+                        state = "pending"
             except Exception as exc:
                 diagnostics.logger.debug("Cottage style not confirmed: %s", type(exc).__name__)
         return {"ok": True, "pushed": state=="confirmed", "synced": state=="confirmed",

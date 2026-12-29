@@ -125,6 +125,9 @@ class MapStorage(
         self._write_revision: int = 1
         self._last_maintenance_ts: float = time.monotonic()
         self._tile_cache_bytes: int | None = None
+        self._wishlist_index_lock = threading.Lock()
+        self._wishlist_place_ids_by_world: dict[str, set[str]] = {}
+        self._known_worlds_wishlist_index: set[str] = set()
         self._conn = self._open_wal_connection(self.db_path)
         split = cache_db_path is not None and (
             Path(cache_db_path).resolve() != self.db_path.resolve()
@@ -147,6 +150,7 @@ class MapStorage(
                 for table in CACHE_TABLES:
                     self._conn.execute(f'DROP TABLE IF EXISTS "{table}"')
             self._mark_stale_art_jobs_interrupted_locked()
+            self._refresh_wishlist_index_locked()
         self.backfill_legacy_photo_pin_media()
         with self._cache_lock:
             self._cache_conn.executescript(CACHE_SCHEMA_SQL)
@@ -172,6 +176,37 @@ class MapStorage(
         conn.execute("PRAGMA wal_autocheckpoint=500;")
         conn.execute("PRAGMA journal_size_limit=8388608;")
         return conn
+
+    def _refresh_wishlist_index_locked(self) -> None:
+        """Rebuild the pure-memory wishlist place index from SQLite while holding ``self._lock``."""
+        try:
+            world_rows = self._conn.execute("SELECT world_id FROM worlds").fetchall()
+            wish_rows = self._conn.execute(
+                "SELECT world_id, place_id FROM places WHERE LOWER(COALESCE(kind, ''))='wishlist'"
+            ).fetchall()
+        except Exception:
+            return
+        known = {str(r["world_id"] or "").strip() for r in world_rows if str(r["world_id"] or "").strip()}
+        by_world: dict[str, set[str]] = {}
+        for r in wish_rows:
+            wid = str(r["world_id"] or "").strip()
+            pid = str(r["place_id"] or "").strip()
+            if wid and pid:
+                known.add(wid)
+                by_world.setdefault(wid, set()).add(pid)
+        with self._wishlist_index_lock:
+            self._known_worlds_wishlist_index = known
+            self._wishlist_place_ids_by_world = by_world
+
+    def is_wishlist_place_cached(self, world_id: str, place_id: str) -> bool:
+        """O(1) pure-memory wishlist lookup (zero SQLite I/O; safe on the asyncio event loop)."""
+        wid = str(world_id or "").strip()
+        pid = str(place_id or "").strip()
+        if not wid or not pid:
+            return False
+        with self._wishlist_index_lock:
+            bucket = self._wishlist_place_ids_by_world.get(wid)
+            return bool(bucket is not None and pid in bucket)
 
     @property
     def write_revision(self) -> int:
@@ -222,6 +257,7 @@ class MapStorage(
                         self._conn.execute(f"RELEASE SAVEPOINT {sp_name};")
                     except Exception:
                         pass
+                self._refresh_wishlist_index_locked()
                 raise
             finally:
                 self._tx_depth -= 1

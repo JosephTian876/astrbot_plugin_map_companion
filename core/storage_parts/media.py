@@ -95,6 +95,20 @@ class MediaStorageMixin:
             if not cur.rowcount:
                 raise ValueError("无法替换其他窗口的作品。")
 
+    def _place_is_public_visible_locked(self, world_id: str, place_id: str) -> bool:
+        """Return True only when ``(world_id, place_id)`` exists in ``places`` and is not ``wishlist``."""
+        wid = str(world_id or "").strip()
+        pid = str(place_id or "").strip()
+        if not wid or not pid:
+            return False
+        pl = self._conn.execute(
+            "SELECT kind FROM places WHERE world_id=? AND place_id=?",
+            (wid, pid),
+        ).fetchone()
+        if not pl:
+            return False
+        return str(pl["kind"] or "").strip().lower() != "wishlist"
+
     def authorize_media_file(
         self,
         kind: str,
@@ -115,14 +129,16 @@ class MediaStorageMixin:
             owner = self.private_owner(row["role_id"])
             if row["pin_id"]:
                 pin = self._conn.execute(
-                    """SELECT visibility FROM photo_pins
+                    """SELECT visibility, place_id FROM photo_pins
                     WHERE pin_id=? AND role_id=? AND world_id=? AND owner_key=?""",
                     (row["pin_id"], row["role_id"], row["world_id"], row["owner_key"]),
                 ).fetchone()
                 if not pin:
                     return None
                 if pin["visibility"] == "public":
-                    return row["digest"]
+                    if self._place_is_public_visible_locked(row["world_id"], pin["place_id"]):
+                        return row["digest"]
+                    return row["digest"] if (not public and row["owner_key"] == owner) else None
             return row["digest"] if not public and row["owner_key"] == owner else None
 
     def list_authorized_media_keys(
@@ -176,7 +192,7 @@ class MediaStorageMixin:
             clauses.append("world_id=?")
             params.append(world_id)
         sql = (
-            "SELECT pin_id, owner_key, role_id, world_id, thumb_ref, artifact_id, visibility "
+            "SELECT pin_id, owner_key, role_id, world_id, place_id, thumb_ref, artifact_id, visibility "
             f"FROM photo_pins WHERE {' AND '.join(clauses)} ORDER BY taken_at DESC, rowid DESC"
         )
         with self._lock:
@@ -190,7 +206,11 @@ class MediaStorageMixin:
                 if not world or world.role_id != row["role_id"]:
                     continue
                 owner = self.private_owner(row["role_id"])
-                if row["visibility"] != "public" and (public or not owner or row["owner_key"] != owner):
+                is_public_pin = (
+                    row["visibility"] == "public"
+                    and self._place_is_public_visible_locked(row["world_id"], row["place_id"])
+                )
+                if not is_public_pin and (public or not owner or row["owner_key"] != owner):
                     continue
                 return {
                     "pin_id": str(row["pin_id"]),
@@ -1162,3 +1182,79 @@ class MediaStorageMixin:
 
     def rollback_scene_auto_art_reservation(self, role_id: str, prev_snapshot: dict[str, Any] | None) -> None:
         self.settle_photo("scene", role_id, prev_snapshot, submitted=False)
+
+    # ---------------------------------------------- Aliased Role Footprint Reconcile
+    _ALIAS_FOOTPRINT_WORLD_TABLES: tuple[str, ...] = (
+        "itinerary_legs",
+        "journey_logs",
+        "photo_pins",
+        "place_memories",
+        "travel_album",
+        "scene_messages",
+        "wishlist_pins",
+        "art_jobs",
+        "private_media_files",
+        "proactive_candidates",
+    )
+
+    def reconcile_aliased_role_footprints(
+        self,
+        alias_role_id: str,
+        canonical_role_id: str,
+    ) -> dict[str, Any]:
+        """Idempotently migrate early orphaned ``alias_role_id`` footprints to ``canonical_role_id``.
+
+        Safety guard: ONLY migrates rows whose ``world_id`` belongs to ``canonical_role_id`` AND
+        ONLY when ``alias_role_id`` does NOT own any world of its own (so distinct multi-role
+        worlds are never merged).
+        """
+        alias = str(alias_role_id or "").strip()
+        canon = str(canonical_role_id or "").strip()
+        if not alias or not canon or alias == canon:
+            return {"ok": True, "migrated": {}, "total": 0}
+
+        migrated: dict[str, int] = {}
+        with self._lock:
+            own_worlds = self._conn.execute(
+                "SELECT 1 FROM worlds WHERE role_id=? LIMIT 1",
+                (alias,),
+            ).fetchone()
+            if own_worlds is not None:
+                return {"ok": True, "migrated": {}, "total": 0, "skipped": "alias_owns_world"}
+
+            canon_world_rows = self._conn.execute(
+                "SELECT world_id FROM worlds WHERE role_id=?",
+                (canon,),
+            ).fetchall()
+            canon_world_ids = [str(r["world_id"]) for r in canon_world_rows if r["world_id"]]
+            if not canon_world_ids:
+                return {"ok": True, "migrated": {}, "total": 0}
+
+            placeholders = ",".join("?" for _ in canon_world_ids)
+            with self.transaction():
+                for table in self._ALIAS_FOOTPRINT_WORLD_TABLES:
+                    try:
+                        cols = {
+                            str(c["name"])
+                            for c in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+                        }
+                    except Exception:
+                        continue
+                    if "role_id" not in cols or "world_id" not in cols:
+                        continue
+                    cur = self._conn.execute(
+                        f"UPDATE {table} SET role_id=? WHERE role_id=? AND world_id IN ({placeholders})",
+                        [canon, alias, *canon_world_ids],
+                    )
+                    if cur.rowcount and cur.rowcount > 0:
+                        migrated[table] = int(cur.rowcount)
+
+        total = sum(migrated.values())
+        if total > 0:
+            diagnostics.logger.info(
+                "Reconciled %d orphaned aliased footprints (%s -> %s)",
+                total,
+                alias,
+                canon,
+            )
+        return {"ok": True, "migrated": migrated, "total": total}

@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from .weather_service import _normalize_weather_city, get_local_time_info
 from .world_models import PlaceNode, WeatherInfo, World, new_id, utc_now_iso
 
 
@@ -61,7 +62,7 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
         total_days=4,
         match_tags=frozenset({"music", "concert", "piano", "violin", "classical", "orchestra", "opera", "recital"}),
         match_kinds=frozenset({"concert_hall", "studio"}),
-        match_keywords=("音乐", "钢琴", "肖邦", "乐谱", "歌剧", "交响", "琴房", "演奏", "排练", "小提琴", "大提琴", "室内乐", "音乐厅", "巡演", "concert", "piano", "opera", "symphony", "recital"),
+        match_keywords=("音乐", "钢琴", "肖邦", "乐谱", "歌剧", "交响", "琴房", "演奏", "排练", "小提琴", "室内乐", "音乐厅", "concert", "piano", "opera", "recital"),
         chapters=(
             StoryChapterSpec(
                 day_index=1,
@@ -71,7 +72,6 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
                 scene_art_cue="sheet music notebook on warm wooden desk, quiet afternoon light",
                 ambient_templates=(
                     "在{place}翻开刚抄好的总谱，铅笔在弱起小节旁落下几道轻痕，{weather_cue}。",
-                    "{place}安静得能听见纸页翻动声，刚把这周要练的乐句重新标了一遍，{weather_cue}。",
                 ),
                 night_whisper="夜深了，刚勾完记号的乐谱还摊在桌灯下，等天亮再从第一段慢板顺起。",
             ),
@@ -83,7 +83,6 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
                 scene_art_cue="quiet rehearsal room with instrument stand, warm lamp glow",
                 ambient_templates=(
                     "{place}的琴凳边放着节拍器，刚刚把慢板呼吸顺过三遍，指尖还留着微温，{weather_cue}。",
-                    "在{place}反复校准那段连音的强弱起伏，屋里回声柔和而干净，{weather_cue}。",
                 ),
                 night_whisper="凌晨屋里很静，琴键盖已经轻轻合上，心里还在默数刚才那段连音的呼吸。",
             ),
@@ -95,7 +94,6 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
                 scene_art_cue="warm concert hall rehearsal stage, soft golden acoustic lights",
                 ambient_templates=(
                     "走进{place}试完第一轮声场，空旷坐席间的余韵比想象里更温柔，{weather_cue}。",
-                    "刚在{place}和伙伴对完终乐章的气口，舞台顶灯暖得像薄暮，{weather_cue}。",
                 ),
                 night_whisper="今晚把排练记下的声场细节收进笔记本，歇够了明天再上台把尾声收圆。",
             ),
@@ -107,69 +105,8 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
                 scene_art_cue="post-concert quiet evening table with warm cup and programme booklet",
                 ambient_templates=(
                     "演出余韵还轻轻停在耳畔，在{place}翻着节目单歇一口气，心里松快又满足，{weather_cue}。",
-                    "把安可曲的尾音收进今晚的记事本里，{place}的灯色正柔和，{weather_cue}。",
                 ),
                 night_whisper="节目单夹进书签里了，这一周紧绷的弦总算松下来，安稳睡个好觉。",
-            ),
-        ),
-    ),
-    StoryArcTemplate(
-        template_id="atelier_seasonal_sketch",
-        theme="atelier",
-        theme_tag="画室季候速写",
-        title="画室季候速写辑",
-        total_days=4,
-        match_tags=frozenset({"art", "atelier", "painting", "sketch", "gallery", "creative"}),
-        match_kinds=frozenset({"atelier", "gallery", "museum", "studio"}),
-        match_keywords=("画室", "速写", "水彩", "油画", "美术馆", "画廊", "插画", "颜料", "素描", "atelier", "gallery", "painting", "sketch"),
-        chapters=(
-            StoryChapterSpec(
-                day_index=1,
-                title="街角采风",
-                beat_summary="带着巴掌大的水彩本出门收集这一季屋檐与树影的颜色。",
-                preferred_kinds=("park", "landmark", "cafe", "coastal"),
-                scene_art_cue="open watercolor sketchbook beside coffee cup, natural window daylight",
-                ambient_templates=(
-                    "在{place}支起小速写本记下此刻天色，颜料盒里刚调出喜欢的灰蓝，{weather_cue}。",
-                    "沿着{place}边走边画下几笔建筑剪影，纸页还带着微凉的空气，{weather_cue}。",
-                ),
-                night_whisper="睡前把白天挑出的几张色卡夹进本子，明早顺着窗光再试一遍底色。",
-            ),
-            StoryChapterSpec(
-                day_index=2,
-                title="试色与构图",
-                beat_summary="回到画案前比对冷暖色调，为这一周的主题画铺开底色。",
-                preferred_kinds=("studio", "atelier", "home"),
-                scene_art_cue="warm sunlit art desk with brushes, ceramic palette and framed drafts",
-                ambient_templates=(
-                    "在{place}把草图重新铺开定好远近光影，笔洗里的水泛着淡淡暖色，{weather_cue}。",
-                    "{place}的桌面上摊着几张试色卡，刚挑出最贴近今天天光的那一格，{weather_cue}。",
-                ),
-                night_whisper="画架盖上防尘布了，夜色下颜料干得慢，刚好留给明天清晨添高光。",
-            ),
-            StoryChapterSpec(
-                day_index=3,
-                title="细笔收尾",
-                beat_summary="添上窗框高光与人物背影，画面终于有了安静呼吸的质感。",
-                preferred_kinds=("gallery", "museum", "atelier", "home"),
-                scene_art_cue="finished botanical illustration drying on wooden easel in soft glow",
-                ambient_templates=(
-                    "替画纸角落落上最后一笔亮色，{place}里安静得只剩画笔轻擦纸面，{weather_cue}。",
-                    "在{place}退后两步端详刚干透的画面，光影层次比预想的更柔和，{weather_cue}。",
-                ),
-                night_whisper="桌灯映着刚干透的画边，心里已经想好明天配哪一只浅木框。",
-            ),
-            StoryChapterSpec(
-                day_index=4,
-                title="装裱与留念",
-                beat_summary="挑一只温润木框装好作品，把这张季候明信片收进旅途画册。",
-                preferred_kinds=("cafe", "bookstore", "home", "gallery"),
-                scene_art_cue="framed postcard illustration on cozy wooden table with wax seal",
-                ambient_templates=(
-                    "把这周画好的小幅水彩装进浅木框，在{place}配上一行日期签注，{weather_cue}。",
-                    "这一辑速写终于收官，坐在{place}慢慢翻看前几天的草稿，{weather_cue}。",
-                ),
-                night_whisper="装好框的画立在床头柜旁，今晚安心休息，下周再收集新的季节颜色。",
             ),
         ),
     ),
@@ -177,11 +114,11 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
         template_id="coastal_tide_letters",
         theme="coastal",
         theme_tag="水岸听潮手记",
-        title="海风与灯塔四日手记",
+        title="海风与水岸四日手记",
         total_days=4,
         match_tags=frozenset({"coastal", "sea", "ocean", "harbor", "cottage", "lakeside"}),
         match_kinds=frozenset({"coastal", "cottage", "park"}),
-        match_keywords=("海风", "海边", "灯塔", "海港", "海岸", "湖畔", "潮汐", "码头", "coastal", "harbor", "lighthouse", "lakeside"),
+        match_keywords=("海风", "海边", "灯塔", "海港", "海岸", "湖畔", "潮汐", "码头", "coastal", "harbor", "lakeside"),
         chapters=(
             StoryChapterSpec(
                 day_index=1,
@@ -191,7 +128,6 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
                 scene_art_cue="calm waterfront promenade in soft morning mist",
                 ambient_templates=(
                     "在{place}听见潮声一下一下轻拍岸阶，风里带着清润的盐汽，{weather_cue}。",
-                    "沿着{place}的水岸慢慢散步，远处的白帆在淡光里轻轻晃动，{weather_cue}。",
                 ),
                 night_whisper="夜里远处潮声隔着窗玻璃显得很轻，明早再趁微凉去水边走走。",
             ),
@@ -203,7 +139,6 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
                 scene_art_cue="cozy seaside bookstore table with vintage maps and fountain pen",
                 ambient_templates=(
                     "在{place}挑到几张压纹很细的明信片，落笔写下今天见到的海色，{weather_cue}。",
-                    "{place}的木桌边摆着一杯热饮，翻到一册旧航海日志舍不得合上，{weather_cue}。",
                 ),
                 night_whisper="刚写好半张明信片压在镇纸下，留着明天日落时把最后一句补齐。",
             ),
@@ -215,69 +150,19 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
                 scene_art_cue="warm dusk window overlooking water with teacup steam",
                 ambient_templates=(
                     "坐在{place}窗边看天际线一点点染成暖橘，杯中热气轻袅，{weather_cue}。",
-                    "{place}这一刻光线刚好斜落在桌布上，静静看着远天变暗也很惬意，{weather_cue}。",
                 ),
                 night_whisper="暮色早就沉下去了，茶杯温热散尽前刚好把今晚的晚风记下来。",
             ),
             StoryChapterSpec(
                 day_index=4,
                 title="寄出这一周",
-                beat_summary="把四天拾到的贝壳色记忆整理好，封存成这一季的旅途折页。",
+                beat_summary="把四天拾到的记忆整理好，封存成这一季的旅途折页。",
                 preferred_kinds=("home", "landmark", "cafe"),
                 scene_art_cue="handwritten travel journal with pressed leaf and warm desk lamp",
                 ambient_templates=(
                     "在{place}把这几天的所见所想写完最后一页，心绪像退潮后的水面一样澄明，{weather_cue}。",
-                    "合上这周的手记本，{place}窗外光影安稳，准备开启下一段小旅程，{weather_cue}。",
                 ),
                 night_whisper="这四天的手记都封进信封里了，夜风正好，安心睡一觉。",
-            ),
-        ),
-    ),
-    StoryArcTemplate(
-        template_id="campus_reading_notes",
-        theme="campus",
-        theme_tag="旧馆觅卷笔记",
-        title="旧馆觅卷三日笔记",
-        total_days=3,
-        match_tags=frozenset({"campus", "study", "reading", "library", "university", "academy"}),
-        match_kinds=frozenset({"library", "bookstore", "campus"}),
-        match_keywords=("图书馆", "学院", "大学", "书院", "校园", "读书", "旧书", "书店", "library", "campus", "university", "academy"),
-        chapters=(
-            StoryChapterSpec(
-                day_index=1,
-                title="书架拾遗",
-                beat_summary="在安静的木质长桌旁找到几册心仪已久的旧版读物。",
-                preferred_kinds=("library", "bookstore", "campus"),
-                scene_art_cue="quiet library wooden desk with stack of books and soft lamp",
-                ambient_templates=(
-                    "在{place}靠窗的木桌坐下，刚翻到一页写满批注的旧章节，{weather_cue}。",
-                    "{place}里只听见轻缓的翻页声，阳光或灯光落在书脊上格外安静，{weather_cue}。",
-                ),
-                night_whisper="书签夹在刚读完的那一页，夜深了先合卷休息，明天再接着翻。",
-            ),
-            StoryChapterSpec(
-                day_index=2,
-                title="午后摘录",
-                beat_summary="换到常去的温暖角落整理读书卡片，顺手记下想分享给你的句子。",
-                preferred_kinds=("cafe", "teahouse", "home", "library"),
-                scene_art_cue="warm cafe corner with notebook, fountain pen and latte",
-                ambient_templates=(
-                    "在{place}把昨天读到的好句子抄进随身卡片，字迹慢悠悠铺开，{weather_cue}。",
-                    "点了一杯温热的饮品坐在{place}整理笔记，思绪清晰又松弛，{weather_cue}。",
-                ),
-                night_whisper="夜里把挑出来的几张读书卡片码齐在桌角，回头见面时念给你听。",
-            ),
-            StoryChapterSpec(
-                day_index=3,
-                title="庭院合卷",
-                beat_summary="读完最后一章出门散步透透气，把这份平静带回住处。",
-                preferred_kinds=("park", "courtyard", "home", "campus"),
-                scene_art_cue="peaceful courtyard bench with closed hardcover book at golden hour",
-                ambient_templates=(
-                    "终于合上这周的最后一章，在{place}慢慢散了会儿步觉得神清气爽，{weather_cue}。",
-                    "带着满页摘录回到{place}，心里装着不少想回头跟你慢慢聊的小发现，{weather_cue}。",
-                ),
-                night_whisper="整本书终于读完合上了，灯下很静，把余韵留进今晚的梦里。",
             ),
         ),
     ),
@@ -287,19 +172,18 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
         theme_tag="街角日常拾光",
         title="城市慢生活四日拾光",
         total_days=4,
-        match_tags=frozenset({"cozy", "modern", "urban", "quiet", "courtyard"}),
-        match_kinds=frozenset({"home", "cafe", "bookstore", "park", "teahouse"}),
+        match_tags=frozenset({"cozy", "modern", "urban", "quiet", "courtyard", "campus", "atelier", "art"}),
+        match_kinds=frozenset({"home", "cafe", "bookstore", "park", "teahouse", "library", "atelier", "gallery"}),
         match_keywords=("街角", "慢生活", "日常", "社区", "散步", "咖啡", "neighborhood", "cozy", "urban"),
         chapters=(
             StoryChapterSpec(
                 day_index=1,
                 title="换一种路线出门",
                 beat_summary="特意绕过平时最熟的路口，去看看街角小店换上的新季橱窗。",
-                preferred_kinds=("bookstore", "park", "landmark", "cafe"),
+                preferred_kinds=("bookstore", "park", "landmark", "cafe", "library"),
                 scene_art_cue="quiet neighborhood corner storefront in soft natural daylight",
                 ambient_templates=(
                     "今天特意绕路经过{place}，街景细节比平时留心看时更耐人寻味，{weather_cue}。",
-                    "在{place}短暂停留了一会儿，顺手记下沿途偶遇的暖色光影，{weather_cue}。",
                 ),
                 night_whisper="夜色沉下来了，记在心里的新路线等天亮精神足了再慢慢去逛。",
             ),
@@ -307,11 +191,10 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
                 day_index=2,
                 title="慢煮一杯热饮",
                 beat_summary="挑一个安静靠窗位歇手放空，听着室内低语整理这周的小计划。",
-                preferred_kinds=("cafe", "teahouse", "home"),
+                preferred_kinds=("cafe", "teahouse", "home", "studio"),
                 scene_art_cue="cozy window seat with steaming ceramic mug and quiet notebook",
                 ambient_templates=(
                     "在{place}选了最安静的靠窗位置，手心捧着温热杯壁慢慢放空，{weather_cue}。",
-                    "{place}里浮动着柔和的烘焙与木头香气，正好适合写几行近况随笔，{weather_cue}。",
                 ),
                 night_whisper="夜里屋里暖烘烘的，泡过的杯子已经洗好倒扣，早点歇下吧。",
             ),
@@ -323,7 +206,6 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
                 scene_art_cue="scenic city landmark overlook with gentle atmospheric depth",
                 ambient_templates=(
                     "特地来{place}走了一遭，这里的天光和轮廓很值得存进画册，{weather_cue}。",
-                    "站在{place}把眼前的景色细细看了一遍，想着回头也能给你指指这个角落，{weather_cue}。",
                 ),
                 night_whisper="地图上圈出来的那个角落记着呢，等明天光线合适再好好留张影。",
             ),
@@ -335,7 +217,6 @@ STORY_ARC_TEMPLATES: tuple[StoryArcTemplate, ...] = (
                 scene_art_cue="warm cozy apartment interior with desk lamp lit at evening",
                 ambient_templates=(
                     "回到{place}点亮熟悉的暖灯，把这几天的见闻一一收进小本子，{weather_cue}。",
-                    "这一周的小故事在{place}画上温柔句点，屋里暖意融融，{weather_cue}。",
                 ),
                 night_whisper="桌灯调暗了，这一周的小确幸都妥帖收进本子里，晚安。",
             ),
@@ -462,6 +343,7 @@ def create_story_arc_state(
     previous_template_id: str = "",
     persona_text: str = "",
     schedule_titles: Sequence[str] = (),
+    tz_name: str = "",
 ) -> dict[str, Any]:
     """Instantiate a new 3-5 day micro-story arc bound to strictly deduplicated real places."""
     now = now_utc or datetime.now(timezone.utc)
@@ -498,11 +380,12 @@ def create_story_arc_state(
                 "night_whisper": ch.night_whisper or ch.beat_summary,
                 "place_id": target.place_id if target else "",
                 "place_name": target.name if target else "",
+                "place_city": target.city if target else "",
                 "scene_art_cue": ch.scene_art_cue,
                 "completed": False,
             }
         )
-    today = now.strftime("%Y-%m-%d")
+    today = _local_day_key(now, tz_name)
     return {
         "arc_id": new_id("arc"),
         "template_id": tpl.template_id,
@@ -643,6 +526,7 @@ def parse_llm_story_arc_response(
     world: World,
     places: Sequence[PlaceNode],
     now_utc: datetime | None = None,
+    tz_name: str = "",
 ) -> dict[str, Any] | None:
     """Strictly validate & normalize 1-shot LLM JSON output, enforcing real deduplicated POIs."""
     doc = _extract_json_object(raw_text)
@@ -709,6 +593,7 @@ def parse_llm_story_arc_response(
                 "night_whisper": night_w,
                 "place_id": target.place_id if target else "",
                 "place_name": target.name if target else "",
+                "place_city": target.city if target else "",
                 "scene_art_cue": art_cue,
                 "completed": False,
             }
@@ -720,7 +605,7 @@ def parse_llm_story_arc_response(
     now = now_utc or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    today = now.strftime("%Y-%m-%d")
+    today = _local_day_key(now, tz_name)
     return {
         "arc_id": new_id("arc"),
         "template_id": "llm_grounded_v2",
@@ -757,6 +642,7 @@ async def generate_llm_story_arc(
     previous_title: str = "",
     now_utc: datetime | None = None,
     timeout_seconds: float = 12.0,
+    tz_name: str = "",
 ) -> dict[str, Any] | None:
     """Invoke a single compact JSON LLM call to synthesize a persona+memory+schedule grounded story arc."""
     if not callable(llm_callable) or not places:
@@ -784,7 +670,48 @@ async def generate_llm_story_arc(
         return None
     if not isinstance(raw_text, str) or not raw_text.strip():
         return None
-    return parse_llm_story_arc_response(raw_text, world=world, places=places, now_utc=now_utc)
+    return parse_llm_story_arc_response(raw_text, world=world, places=places, now_utc=now_utc, tz_name=tz_name)
+
+
+def _local_day_key(now_utc: datetime, tz_name: str = "") -> str:
+    clean_tz = str(tz_name or "").strip()
+    if clean_tz:
+        try:
+            local_dt = get_local_time_info(clean_tz, now_utc).get("local_dt")
+            if local_dt is not None:
+                return local_dt.strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return now_utc.strftime("%Y-%m-%d")
+
+
+def _chapter_matches_place_locality(
+    ch: Mapping[str, Any],
+    *,
+    place: PlaceNode,
+    places_by_id: Mapping[str, PlaceNode] | None = None,
+) -> bool:
+    """Prevent cross-city chapter prefix splicing (e.g. a Tokyo chapter pasted onto a Zurich apartment)."""
+    ch_pid = str(ch.get("place_id") or "").strip()
+    if ch_pid and place.place_id and ch_pid == place.place_id:
+        return True
+    ch_city = str(ch.get("place_city") or "").strip()
+    if not ch_city and ch_pid and places_by_id and ch_pid in places_by_id:
+        ch_city = str(places_by_id[ch_pid].city or "").strip()
+    pl_city = str(place.city or "").strip()
+    norm_ch_city = _normalize_weather_city(ch_city) if ch_city else ""
+    norm_pl_city = _normalize_weather_city(pl_city) if pl_city else ""
+    if norm_ch_city and norm_pl_city:
+        return norm_ch_city == norm_pl_city
+    # Legacy persisted arcs without place_city: if chapter targets another place_id in a known
+    # different city mentioned in place_name, avoid cross-city splicing.
+    if ch_pid and place.place_id and ch_pid != place.place_id and norm_pl_city:
+        ch_pname = str(ch.get("place_name") or "").strip()
+        if ch_pname:
+            norm_pname_city = _normalize_weather_city(ch_pname)
+            if norm_pname_city and norm_pname_city != norm_pl_city and norm_pname_city != ch_pname.lower():
+                return False
+    return True
 
 
 def sync_story_arc_for_time(
@@ -795,8 +722,9 @@ def sync_story_arc_for_time(
     now_utc: datetime | None = None,
     persona_text: str = "",
     schedule_titles: Sequence[str] = (),
+    tz_name: str = "",
 ) -> tuple[dict[str, Any], bool]:
-    """Ensure an active story arc exists and gently advance its chapter across calendar days.
+    """Ensure an active story arc exists and gently advance its chapter across local calendar days.
 
     Returns ``(arc_state, chapter_changed)``.
     """
@@ -810,6 +738,7 @@ def sync_story_arc_for_time(
             now_utc=now,
             persona_text=persona_text,
             schedule_titles=schedule_titles,
+            tz_name=tz_name,
         ), True
 
     arc = {
@@ -823,12 +752,14 @@ def sync_story_arc_for_time(
             now_utc=now,
             persona_text=persona_text,
             schedule_titles=schedule_titles,
+            tz_name=tz_name,
         ), True
 
-    today = now.strftime("%Y-%m-%d")
+    today = _local_day_key(now, tz_name)
     try:
-        start_dt = datetime.strptime(str(arc.get("started_day") or today), "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        elapsed_days = max(0, (now.date() - start_dt.date()).days)
+        today_date = datetime.strptime(today, "%Y-%m-%d").date()
+        start_date = datetime.strptime(str(arc.get("started_day") or today), "%Y-%m-%d").date()
+        elapsed_days = max(0, (today_date - start_date).days)
     except ValueError:
         elapsed_days = 0
 
@@ -842,6 +773,7 @@ def sync_story_arc_for_time(
             previous_template_id=str(arc.get("template_id") or ""),
             persona_text=persona_text,
             schedule_titles=schedule_titles,
+            tz_name=tz_name,
         )
         return fresh, True
 
@@ -867,6 +799,7 @@ def advance_story_arc_chapter(
     now_utc: datetime | None = None,
     persona_text: str = "",
     schedule_titles: Sequence[str] = (),
+    tz_name: str = "",
 ) -> dict[str, Any]:
     """Explicitly advance to the next chapter (or rotate into a fresh 3-5 day arc)."""
     now = now_utc or datetime.now(timezone.utc)
@@ -881,6 +814,7 @@ def advance_story_arc_chapter(
             previous_template_id=prev_tpl,
             persona_text=persona_text,
             schedule_titles=schedule_titles,
+            tz_name=tz_name,
         )
 
     arc = {
@@ -897,9 +831,10 @@ def advance_story_arc_chapter(
             previous_template_id=str(arc.get("template_id") or ""),
             persona_text=persona_text,
             schedule_titles=schedule_titles,
+            tz_name=tz_name,
         )
     arc["current_chapter_index"] = cur_idx + 1
-    arc["last_advanced_day"] = now.strftime("%Y-%m-%d")
+    arc["last_advanced_day"] = _local_day_key(now, tz_name)
     arc["updated_at"] = now.isoformat(timespec="seconds")
     return arc
 
@@ -913,8 +848,13 @@ def render_story_arc_line(
     recent_slices: Sequence[str] = (),
     now_utc: datetime | None = None,
     is_night_or_sleep: bool = False,
+    places_by_id: Mapping[str, PlaceNode] | None = None,
 ) -> str:
-    """Compose a fresh, non-repetitive contextual ambient line anchored to the active story chapter."""
+    """Compose a fresh, non-repetitive contextual ambient line anchored to the active story chapter.
+
+    Strictly suppresses chapter prefixes when the active chapter is anchored in a different city
+    than ``place`` so cross-city narratives never get spliced onto the wrong landmark.
+    """
     if not isinstance(arc_state, Mapping):
         return ""
     chapters = arc_state.get("chapters")
@@ -922,6 +862,8 @@ def render_story_arc_line(
         return ""
     idx = max(0, min(len(chapters) - 1, int(arc_state.get("current_chapter_index") or 0)))
     ch = chapters[idx] if isinstance(chapters[idx], Mapping) else {}
+    if not _chapter_matches_place_locality(ch, place=place, places_by_id=places_by_id):
+        return ""
     tpl = _TEMPLATES_BY_ID.get(str(arc_state.get("template_id") or ""))
     spec = tpl.chapters[idx] if (tpl and idx < len(tpl.chapters)) else None
 

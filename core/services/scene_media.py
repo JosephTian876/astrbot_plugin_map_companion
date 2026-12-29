@@ -461,26 +461,32 @@ class SceneMediaService(SceneSightMixin):
 
         def _load_scene_base_sync():
             _, w, pres, cur_pl = self.resolve_active_context(role_id)
+            if is_group:
+                pres, cur_pl, _ = self._sanitize_group_context(w, pres, cur_pl)
             t_pl = cur_pl
             if place_id:
                 found = self.storage.get_place(w.world_id, place_id)
-                if found is None or (is_group and found.kind == "wishlist"):
+                if found is None or (is_group and (found.kind or "").strip().lower() == "wishlist"):
                     raise ValueError("目标地点不可用，请重新选择。")
                 t_pl = found
-            p_photos = self._filter_real_photo_pins(
-                self.storage.list_photo_pins(
+            if is_group and (not t_pl.place_id or (t_pl.kind or "").strip().lower() == "wishlist"):
+                p_photos = []
+                p_mems = []
+            else:
+                p_photos = self._filter_real_photo_pins(
+                    self.storage.list_photo_pins(
+                        w.world_id,
+                        place_id=t_pl.place_id,
+                        include_private=not is_group,
+                        role_id=w.role_id,
+                    )
+                )
+                p_mems = self.storage.list_place_memories(
                     w.world_id,
                     place_id=t_pl.place_id,
                     include_private=not is_group,
                     role_id=w.role_id,
                 )
-            )
-            p_mems = self.storage.list_place_memories(
-                w.world_id,
-                place_id=t_pl.place_id,
-                include_private=not is_group,
-                role_id=w.role_id,
-            )
             return w, pres, t_pl, p_photos, p_mems
 
         world, presence, target_place, place_photos, place_memories = await asyncio.to_thread(_load_scene_base_sync)
@@ -490,7 +496,11 @@ class SceneMediaService(SceneSightMixin):
         scene_art, soundscape, capabilities, art_jobs = await asyncio.to_thread(
             lambda: (
                 None if is_group else self._scene_art_meta(snapshot),
-                self.get_ambient_soundscape(role_id=world.role_id, world_id=world.world_id),
+                (
+                    {"playing": False, "track": "mute", "track_label": "静音", "updated_at": ""}
+                    if is_group
+                    else self.get_ambient_soundscape(role_id=world.role_id, world_id=world.world_id)
+                ),
                 {} if is_group else self._scene_art_capabilities(snapshot),
                 [] if is_group else self._art_jobs_list(world_id=world.world_id, role_id=world.role_id),
             )
@@ -609,8 +619,16 @@ class SceneMediaService(SceneSightMixin):
             resolved_wid = world.world_id
 
         places = self.storage.list_places(resolved_wid)
-        places_by_id = {p.place_id: p for p in places}
-        places_by_name = {p.name: p for p in places if p.name}
+        visible_places = (
+            [p for p in places if (p.kind or "").strip().lower() != "wishlist"]
+            if is_group
+            else places
+        )
+        allowed_place_ids = {p.place_id for p in visible_places} if is_group else None
+        if is_group and clean_pid and clean_pid not in allowed_place_ids:
+            return {"photos": [], "total": 0, "world_id": resolved_wid}
+        places_by_id = {p.place_id: p for p in visible_places}
+        places_by_name = {p.name: p for p in visible_places if p.name}
         default_city_name = (
             str(world.default_city.get("name") or "").strip()
             if world is not None and isinstance(world.default_city, dict)
@@ -686,7 +704,10 @@ class SceneMediaService(SceneSightMixin):
         photo_meta_map = load_photo_pin_meta_map(self.storage, pins)
         by_art = {str(item.get("art_key") or ""): item for item in unified if item.get("art_key")}
         for pin in pins:
-            if is_group and pin.visibility == "private_pair":
+            if is_group and (
+                pin.visibility == "private_pair"
+                or (allowed_place_ids is not None and pin.place_id not in allowed_place_ids)
+            ):
                 continue
             photo_key = _extract_photo_key(pin.thumb_ref, pin.artifact_id)
             cache_key = _extract_scene_art_cache_key(pin.thumb_ref, pin.artifact_id)
@@ -718,6 +739,13 @@ class SceneMediaService(SceneSightMixin):
                 continue
             seen_ids.add(pin.pin_id)
             seen_urls.add(img_url)
+            from_pid = str(enriched.get("from_place_id") or "")
+            to_pid = str(enriched.get("to_place_id") or "")
+            if is_group and allowed_place_ids is not None:
+                if from_pid and from_pid not in allowed_place_ids:
+                    from_pid = ""
+                if to_pid and to_pid not in allowed_place_ids:
+                    to_pid = ""
             unified.append(
                 {
                     "photo_id": pin.pin_id,
@@ -730,8 +758,8 @@ class SceneMediaService(SceneSightMixin):
                     "en_route": bool(enriched.get("en_route", False)),
                     "position_source": enriched.get("position_source", "nearby"),
                     "journey_id": enriched.get("journey_id", ""),
-                    "from_place_id": enriched.get("from_place_id", ""),
-                    "to_place_id": enriched.get("to_place_id", ""),
+                    "from_place_id": from_pid,
+                    "to_place_id": to_pid,
                     "image_url": img_url,
                     "photo_key": photo_key,
                     "cache_key": cache_key,
@@ -830,7 +858,11 @@ class SceneMediaService(SceneSightMixin):
                 explicit_place_override=bool(explicit_place_id) and not en_route,
             )
 
-        visibility = str(payload.get("visibility") or "private_pair")
+        visibility = (
+            "private_pair"
+            if (target_place.kind or "").strip().lower() == "wishlist"
+            else str(payload.get("visibility") or "private_pair")
+        )
         art_key = str(payload.get("art_key") or "").strip()
         sha256 = str(payload.get("sha256") or "").strip().lower()
         artifact_id = str(payload.get("artifact_id") or "")

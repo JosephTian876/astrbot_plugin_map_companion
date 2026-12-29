@@ -361,30 +361,35 @@ class ArtVisionReviewGate:
         target: str,
         context_meta: Mapping[str, Any],
     ) -> ArtReviewResult | None:
-        svc = self._resolve_decision_service()
-        if svc is None:
-            return None
-
-        # Never run image review blindly through a text-only or unready decision backend.
-        supports_mm = getattr(svc, "supports_multimodal", None)
-        if supports_mm is False:
-            return None
-        is_ready_fn = getattr(svc, "is_ready", None)
-        if callable(is_ready_fn):
-            try:
-                if is_ready_fn() is False:
-                    return None
-            except Exception:
+        def _probe_decision_backend() -> Any | None:
+            candidate = self._resolve_decision_service()
+            if candidate is None:
                 return None
-        if supports_mm is None:
-            status_fn = getattr(svc, "status", None)
-            if callable(status_fn):
+            # Never run image review blindly through a text-only or unready decision backend.
+            supports_mm = getattr(candidate, "supports_multimodal", None)
+            if supports_mm is False:
+                return None
+            is_ready_fn = getattr(candidate, "is_ready", None)
+            if callable(is_ready_fn):
                 try:
-                    st = status_fn()
-                    if isinstance(st, Mapping) and st.get("supports_multimodal") is False:
+                    if is_ready_fn() is False:
                         return None
                 except Exception:
-                    pass
+                    return None
+            if supports_mm is None:
+                status_fn = getattr(candidate, "status", None)
+                if callable(status_fn):
+                    try:
+                        st = status_fn()
+                        if isinstance(st, Mapping) and st.get("supports_multimodal") is False:
+                            return None
+                    except Exception:
+                        pass
+            return candidate
+
+        svc = await asyncio.to_thread(_probe_decision_backend)
+        if svc is None:
+            return None
 
         t0 = time.monotonic()
         prompt = build_review_prompt(target, context_meta)

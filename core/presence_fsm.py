@@ -481,6 +481,7 @@ def build_distance_arc(
         "user_label": display_origin,
         "user_lat": round(float(user_lat), 6),
         "user_lng": round(float(user_lng), 6),
+        "user_timezone": str(user_timezone or ""),
         "coords_configured": coords_configured,
         "target_city": target_city,
         "target_lat": round(float(current_lat), 6),

@@ -78,6 +78,8 @@ class WorldsStorageMixin:
             )
             if not cursor.rowcount:
                 raise ValueError("世界编号已属于其他角色。")
+            with self._wishlist_index_lock:
+                self._known_worlds_wishlist_index.add(world.world_id)
         return world
 
     def get_world(self, world_id: str) -> World | None:
@@ -188,6 +190,17 @@ class WorldsStorageMixin:
                     json.dumps(place.tags, ensure_ascii=False),
                 ),
             )
+            is_wish = str(place.kind or "").strip().lower() == "wishlist"
+            with self._wishlist_index_lock:
+                self._known_worlds_wishlist_index.add(place.world_id)
+                bucket = self._wishlist_place_ids_by_world.get(place.world_id)
+                if is_wish:
+                    if bucket is None:
+                        self._wishlist_place_ids_by_world[place.world_id] = {place.place_id}
+                    else:
+                        bucket.add(place.place_id)
+                elif bucket is not None:
+                    bucket.discard(place.place_id)
         return place
 
     def get_place(self, world_id: str, place_id: str) -> PlaceNode | None:
@@ -196,7 +209,21 @@ class WorldsStorageMixin:
                 "SELECT * FROM places WHERE world_id=? AND place_id=?",
                 (world_id, place_id),
             ).fetchone()
-        return self._row_to_place(row) if row else None
+        if not row:
+            return None
+        pl = self._row_to_place(row)
+        is_wish = str(pl.kind or "").strip().lower() == "wishlist"
+        with self._wishlist_index_lock:
+            self._known_worlds_wishlist_index.add(pl.world_id)
+            bucket = self._wishlist_place_ids_by_world.get(pl.world_id)
+            if is_wish:
+                if bucket is None:
+                    self._wishlist_place_ids_by_world[pl.world_id] = {pl.place_id}
+                else:
+                    bucket.add(pl.place_id)
+            elif bucket is not None:
+                bucket.discard(pl.place_id)
+        return pl
 
     def list_places(self, world_id: str) -> list[PlaceNode]:
         with self._lock:
@@ -204,7 +231,15 @@ class WorldsStorageMixin:
                 "SELECT * FROM places WHERE world_id=? ORDER BY visit_count DESC, name ASC",
                 (world_id,),
             ).fetchall()
-        return [self._row_to_place(r) for r in rows]
+        places = [self._row_to_place(r) for r in rows]
+        wish_ids = {p.place_id for p in places if str(p.kind or "").strip().lower() == "wishlist"}
+        with self._wishlist_index_lock:
+            self._known_worlds_wishlist_index.add(world_id)
+            if wish_ids:
+                self._wishlist_place_ids_by_world[world_id] = wish_ids
+            else:
+                self._wishlist_place_ids_by_world.pop(world_id, None)
+        return places
 
     def delete_place(self, world_id: str, place_id: str) -> bool:
         with self._lock:
@@ -216,6 +251,10 @@ class WorldsStorageMixin:
                 "DELETE FROM transit_edges WHERE world_id=? AND (from_place_id=? OR to_place_id=?)",
                 (world_id, place_id, place_id),
             )
+            with self._wishlist_index_lock:
+                bucket = self._wishlist_place_ids_by_world.get(world_id)
+                if bucket is not None:
+                    bucket.discard(place_id)
         return cur.rowcount > 0
 
     @staticmethod
@@ -711,3 +750,6 @@ class WorldsStorageMixin:
             self._conn.execute("DELETE FROM places WHERE world_id=?", (wid,))
             self._conn.execute("DELETE FROM indoor_spaces WHERE world_id=?", (wid,))
             self._conn.execute("DELETE FROM transit_edges WHERE world_id=?", (wid,))
+            with self._wishlist_index_lock:
+                self._known_worlds_wishlist_index.add(wid)
+                self._wishlist_place_ids_by_world.pop(wid, None)

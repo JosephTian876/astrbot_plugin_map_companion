@@ -32,7 +32,7 @@ def public_presence(presence: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def public_snapshot(scene: Mapping[str, Any]) -> dict[str, Any]:
+def public_snapshot(scene: Mapping[str, Any], *, is_wishlist_override: bool = False) -> dict[str, Any]:
     result = _pick(
         scene,
         "snapshot_id captured_at role_id role_name world_id world_mode place_id place_name place_kind "
@@ -41,14 +41,35 @@ def public_snapshot(scene: Mapping[str, Any]) -> dict[str, Any]:
     )
     if result.get("status") == "co_present":
         result["status"] = "staying"
-    if result.get("place_kind") == "wishlist":
-        result.update(place_id="", place_name="旅途中", city="", region="", room_name="", room_id=None)
+    is_wishlist = (
+        bool(is_wishlist_override)
+        or str(result.get("place_kind") or "").strip().lower() == "wishlist"
+        or result.get("place_id") == ""
+    )
+    if is_wishlist:
+        result.update(
+            place_id="",
+            place_name="旅途中",
+            place_kind="",
+            city="",
+            region="",
+            indoor_or_outdoor="outdoor",
+            has_indoor_floorplan=False,
+            indoor_space_id=None,
+            floor_id=None,
+            room_name="",
+            room_id=None,
+            timezone="",
+            local_time_label="",
+            local_hour=None,
+            transit=None,
+        )
     activity = "正在路上" if result.get("status") == "commuting" else "停留中"
     weather = scene.get("weather")
     result.update(
         status_line=activity, activity=activity, custom_mood_note="", live_mood={"mood_summary": "", "mood_axes": {}, "synced": False},
         co_present=False, presence_mode="observing", distance_arc=None, user_live_context=None,
-        weather=_pick(weather, "condition weather_code temperature_c solar_phase") if isinstance(weather, Mapping) else {},
+        weather={} if is_wishlist else (_pick(weather, "condition weather_code temperature_c solar_phase") if isinstance(weather, Mapping) else {}),
         recent_messages=[],
         place_logs=[dict(row) for row in scene.get("place_logs") or []
                     if isinstance(row, Mapping) and row.get("visibility") == "public"],
@@ -59,6 +80,8 @@ def public_snapshot(scene: Mapping[str, Any]) -> dict[str, Any]:
 def public_event(event_type: str, data: Mapping[str, Any]) -> dict[str, Any] | None:
     """An unfamiliar payload never gains access to a public channel by default."""
     if event_type in ("photo_pinned", "photo_pin_updated", "photo_pin_deleted", "memory_added", "memory_deleted"):
+        if data.get("_is_wishlist_place"):
+            return None
         key = "pin" if event_type.startswith("photo_") else "memory"
         row = data.get(key, data)
         if not isinstance(row, Mapping) or row.get("visibility") != "public":
@@ -76,9 +99,27 @@ def public_event(event_type: str, data: Mapping[str, Any]) -> dict[str, Any] | N
     if event_type == "avatar_updated" and data.get("target") != "character":
         return None
     result = _pick(data, "event_id event_kind revision world_id role_id server_boot_id layout_rev seq reason sync_required")
-    for key, project in (("presence", public_presence), ("scene_snapshot", public_snapshot), ("world", public_world)):
-        if isinstance(data.get(key), Mapping):
-            result[key] = project(data[key])
+    raw_snap = data.get("scene_snapshot")
+    raw_pres = data.get("presence")
+    is_wishlist_ev = bool(
+        data.get("_is_wishlist_place")
+        or (isinstance(raw_pres, Mapping) and raw_pres.get("_is_wishlist_place"))
+        or (
+            isinstance(raw_snap, Mapping)
+            and (
+                str(raw_snap.get("place_kind") or "").strip().lower() == "wishlist"
+                or raw_snap.get("place_id") == ""
+            )
+        )
+    )
+    if isinstance(raw_pres, Mapping):
+        result["presence"] = public_presence(raw_pres)
+    if isinstance(raw_snap, Mapping):
+        result["scene_snapshot"] = public_snapshot(raw_snap, is_wishlist_override=is_wishlist_ev)
+    if isinstance(data.get("world"), Mapping):
+        result["world"] = public_world(data["world"])
+    if is_wishlist_ev and isinstance(result.get("presence"), dict):
+        result["presence"]["current_place_id"] = ""
     if isinstance(data.get("places"), list):
         result["places"] = [public_place(place) for place in data["places"]
                             if isinstance(place, Mapping) and place.get("kind") != "wishlist"]

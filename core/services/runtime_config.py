@@ -34,6 +34,7 @@ from ..proxy_config import (
     validate_proxy_url,
     validate_public_http_url,
 )
+from ..weather_service import normalize_weather_sync_mode
 from ..world_models import AUTO_FOLLOW_COTTAGE_THEME, DEFAULT_ROLE_ID, DEFAULT_ROLE_NAME, normalize_ui_theme
 from ..performance_tuner import (
     DEFAULT_PROFILE,
@@ -197,6 +198,7 @@ class RuntimeConfigService(StateSnapshotMixin):
             "user_home_lat": None if is_group else float(self.config.get("user_home_lat", DEFAULT_USER_HOME_LAT) or 0.0),
             "user_home_lng": None if is_group else float(self.config.get("user_home_lng", DEFAULT_USER_HOME_LNG) or 0.0),
             "user_home_timezone": "" if is_group else str(self.config.get("user_home_timezone", "Asia/Shanghai")),
+            "weather_sync_mode": self._effective_weather_sync_mode(),
             "role_timezone_mode": self._effective_timezone_mode(),
             "proxy_configured": bool(configured_proxy) and not is_group,
             "proxy_url": proxy_url,
@@ -553,6 +555,8 @@ class RuntimeConfigService(StateSnapshotMixin):
 
     async def test_proxy(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         req = dict(payload or {})
+        if self._normalize_scope(req) != "private":
+            raise PermissionError("群聊模式下禁止测试网络代理。")
         raw_proxy = req.get("proxy_url")
         if raw_proxy is None:
             raw_proxy = req.get("http_proxy")
@@ -567,7 +571,9 @@ class RuntimeConfigService(StateSnapshotMixin):
         return await test_proxy_connectivity(str(raw_proxy or ""), bypass_domains=bypass)
 
     @role_scoped
-    async def update_settings(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    async def update_settings(
+        self, payload: Mapping[str, Any], *, skip_weather_warmup: bool = False
+    ) -> dict[str, Any]:
         scope = self._normalize_scope(payload)
         if scope != "private":
             state = await self.get_state(scope="group")
@@ -720,6 +726,8 @@ class RuntimeConfigService(StateSnapshotMixin):
             elif key == "role_timezone_mode":
                 tz_mode = str(value or "").strip().lower()
                 validated_updates[key] = tz_mode if tz_mode in ("follow_user", "role_city") else "follow_user"
+            elif key == "weather_sync_mode":
+                validated_updates[key] = normalize_weather_sync_mode(value)
             elif key == "world_familiarity":
                 validated_updates[key] = normalize_world_familiarity(str(value or "mostly_known"))
             else:
@@ -853,32 +861,59 @@ class RuntimeConfigService(StateSnapshotMixin):
         if "render_tier" in changed or "disabled_llm_tools" in changed:
             sync_errors = await self.sync_tool_availability()
 
+        network_changed = bool(
+            {"proxy_url", "http_proxy", "proxy_bypass_domains", "map_engine_tier"} & set(changed)
+        )
+        if "weather_sync_mode" in changed or network_changed:
+            self.clear_host_weather_cache()
+            self.weather_service.invalidate_active_cache()
+
         def _update_world_and_snapshot_sync():
             _, w, pres, pl = self.resolve_active_context(rid, world.world_id, auto_advance_commute=False)
             snap = self._build_snapshot_sync(
                 world=w, presence=pres, place=pl, scope_kind=scope
             )
-            return w, pres, pl, snap
+            tz_name = self._resolve_role_display_timezone(pl)
+            return w, pres, pl, snap, tz_name
 
-        world, presence, place, snapshot = await asyncio.to_thread(_update_world_and_snapshot_sync)
-        network_changed = bool(
-            {"proxy_url", "http_proxy", "proxy_bypass_domains", "map_engine_tier"} & set(changed)
-        )
-        if network_changed or "role_timezone_mode" in changed:
+        world, presence, place, snapshot, eff_tz = await asyncio.to_thread(_update_world_and_snapshot_sync)
+        if not skip_weather_warmup and (
+            network_changed or "role_timezone_mode" in changed or "weather_sync_mode" in changed
+        ):
+            coro = None
             try:
+                cache_key = self._weather_cache_key(world, place, eff_tz)
                 loop = asyncio.get_running_loop()
-                loop.create_task(
-                    self.weather_service.get_weather(
+                if (
+                    "weather_sync_mode" in changed
+                    and not network_changed
+                    and self._effective_weather_sync_mode() in ("follow_companion", "auto_match")
+                ):
+                    coro = self._resolve_place_weather_async(
+                        world=world,
+                        place=place,
+                        eff_tz=eff_tz,
+                        force_refresh=True,
+                    )
+                else:
+                    coro = self.weather_service.get_weather(
                         lat=place.lat,
                         lng=place.lng,
-                        tz_name=self._resolve_role_display_timezone(place),
-                        city=place.city,
+                        tz_name=eff_tz,
+                        city=place.city or place.name,
                         world_mode=world.mode,
-                        cache_key=f"{world.world_id}:{place.city or place.place_id}",
+                        cache_key=cache_key,
+                        force_refresh=True,
                     )
-                )
+                task = loop.create_task(coro)
+                coro = None
+                task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+                track_fn = getattr(self, "_track_bg_task", None)
+                if callable(track_fn):
+                    track_fn(task)
             except Exception:
-                pass
+                if coro is not None:
+                    coro.close()
         # Evaluate engine status & optional proxy probe strictly off the event loop.
         engine_status = await self.geo_gateway.aget_engine_status(
             role_lat=place.lat,
@@ -1079,6 +1114,8 @@ class RuntimeConfigService(StateSnapshotMixin):
     async def toggle_skill_tools(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Toggle one tool or apply a batch preset ('companion' | 'architect' | 'all' | 'basic' | 'text' | 'readonly' | explicit)."""
         req = dict(payload or {})
+        if self._normalize_scope(req) != "private":
+            raise PermissionError("群聊模式下禁止修改技能工具开关。")
         prev_effective = set(self.get_disabled_llm_tools())
         persisted = self._get_persisted_disabled_llm_tools()
         individual = disabled_actions(self.config.get("disabled_llm_tools"))
@@ -1205,6 +1242,8 @@ class RuntimeConfigService(StateSnapshotMixin):
 
     def update_performance_tuning(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Apply host limits independently of device-only render recommendations."""
+        if self._normalize_scope(payload) != "private":
+            raise PermissionError("群聊模式下禁止修改性能调优配置。")
         clean = validate_tuning_update(payload)
         with self._settings_lock:
             prev = self._load_raw_tuning_config()

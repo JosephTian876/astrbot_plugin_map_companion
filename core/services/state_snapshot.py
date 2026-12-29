@@ -17,7 +17,13 @@ from ..public_scope import public_world, public_place, public_presence, public_s
 from ..fog_of_war import is_place_discovered, resolve_discovered_place_ids, visible_by_distance
 from ..indoor_archetypes import VENUE_FURNITURE_TYPES
 from ..room_sync import sanitize_daily_outfit
-from ..weather_service import get_local_time_info, weather_for_phase, weather_info_from_host_snapshot
+from ..weather_service import (
+    diagnose_host_weather_match,
+    get_local_time_info,
+    normalize_weather_sync_mode,
+    weather_for_phase,
+    weather_info_from_host_snapshot,
+)
 from ..config_defaults import resolve_standalone_port
 from ..photo_autonomy import enrich_photo_pin_dict, load_photo_pin_meta_map
 from ..presence_fsm import build_scene_snapshot
@@ -34,7 +40,7 @@ from ..world_context_writer import format_room_atmosphere
 from ..world_generator import CANONICAL_FURNITURE_TYPES
 from ..world_editor import backdrop_revision, primary_home, world_revision
 from .base import MapServiceBase
-from .role_scope import role_scoped
+from .role_scope import current_scope, role_scoped
 
 
 def _weather_location(context):
@@ -463,12 +469,85 @@ class StateSnapshotMixin(MapServiceBase):
         granted = set(perms.get("granted") or ())
         return (not bound) or ("role_context.read" not in granted)
 
+    def _resolve_room_sync_diagnostics(
+        self,
+        *,
+        role_id: str,
+        world_id: str = "",
+        space_id: str = "",
+        connected: bool = False,
+        room_cap_granted: bool = False,
+    ) -> dict[str, Any]:
+        """Compute honest Cottage house-style sync diagnostics (green ONLY when ``revision > 0``)."""
+        enabled = bool(
+            self.config.get("enable_companion_bridge", True)
+            and self.config.get("sync_cottage_house_style", True) is True
+        )
+        live_rev = 0
+        live_style = ""
+        live_dir = ""
+        live_updated = ""
+        status_fn = getattr(self, "_room_sync_status_fn", None)
+        if callable(status_fn):
+            eff_uid = str(current_scope()[0] or "").strip()
+            try:
+                try:
+                    st = status_fn(role_id, user_id=eff_uid)
+                except TypeError:
+                    st = status_fn(role_id)
+                if isinstance(st, Mapping):
+                    live_rev = int(st.get("revision") or 0)
+                    live_style = str(st.get("house_style") or "")
+                    live_dir = str(st.get("direction") or "")
+                    live_updated = str(st.get("updated_at") or "")
+            except Exception:
+                pass
+        stored_rev = 0
+        owner = self.private_owner(role_id)
+        if owner and world_id and space_id:
+            try:
+                stored_rev = int(
+                    self.storage.get_setting(f"cottage_revision:{owner}:{role_id}:{world_id}:{space_id}", 0) or 0
+                )
+            except (TypeError, ValueError):
+                stored_rev = 0
+        confirmed_rev = max(live_rev, stored_rev)
+        confirmed = bool(connected and enabled and room_cap_granted and confirmed_rev > 0)
+        eff_rev = confirmed_rev if confirmed else 0
+        if not connected:
+            st_code = "standalone"
+        elif not enabled:
+            st_code = "disabled"
+        elif not room_cap_granted:
+            st_code = "pending_permission"
+        elif confirmed:
+            st_code = "synced"
+        else:
+            st_code = "awaiting_cottage_receipt"
+        return {
+            "status": st_code,
+            "confirmed": confirmed,
+            "synced": confirmed,
+            "revision": eff_rev,
+            "confirmed_revision": eff_rev,
+            "last_known_revision": confirmed_rev,
+            "house_style": live_style if confirmed else "",
+            "direction": live_dir if confirmed else "",
+            "updated_at": live_updated if confirmed else "",
+            "sync_scope": "house_style_only",
+            "granted": bool(room_cap_granted),
+            "capability_granted": bool(room_cap_granted),
+        }
+
     def _resolve_linkage_state(
         self,
         *,
         is_group: bool,
         binding: Mapping[str, Any],
         permissions: Mapping[str, Any] | None,
+        role_id: str = "",
+        world_id: str = "",
+        space_id: str = "",
     ) -> tuple[str, str, dict[str, Any] | None]:
         raw_connected = bool(self._companion_connected_fn()) or bool(binding.get("host_connected"))
         raw_tier = str(binding.get("bridge_tier") or "").strip()
@@ -480,7 +559,36 @@ class StateSnapshotMixin(MapServiceBase):
             companion_permissions=permissions,
             private_chat_binding=binding,
         )
+        granted_set = (
+            {str(c).strip() for c in (permissions.get("granted") or ()) if str(c).strip()}
+            if isinstance(permissions, Mapping)
+            else set()
+        )
+        room_cap_granted = bool(
+            diag["connected"]
+            and (
+                ("room_state.sync" in granted_set and bool(permissions.get("bound")))
+                if isinstance(permissions, Mapping)
+                else (diag["bridge_tier"] != "tier0_readonly")
+            )
+        )
+        diag["room_sync"] = self._resolve_room_sync_diagnostics(
+            role_id=role_id or self._primary_role_id(),
+            world_id=world_id,
+            space_id=space_id,
+            connected=bool(diag["connected"]),
+            room_cap_granted=room_cap_granted,
+        )
         return diag["bridge_tier"], status, diag
+
+    def clear_host_weather_cache(self) -> None:
+        """Clear cached host weather observations so next snapshot re-evaluates fresh host/live weather."""
+        with self._weather_observation_lock:
+            self._cached_host_weather_by_place.clear()
+        self.weather_service.note_change()
+
+    def _effective_weather_sync_mode(self) -> str:
+        return normalize_weather_sync_mode(self.config.get("weather_sync_mode", "auto_match"))
 
     def _resolve_host_weather_if_fresh(
         self,
@@ -492,8 +600,11 @@ class StateSnapshotMixin(MapServiceBase):
         now_utc: datetime | None = None,
         allow_cached_host: bool = False,
     ) -> WeatherInfo | None:
-        """Prefer fresh, city-matched host weather snapshot (<= 90 min station TTL) for 100% dual-end consistency."""
+        """Prefer fresh, policy-matched host weather snapshot (<= 90 min station TTL) for dual-end consistency."""
         if world.mode != "real":
+            return None
+        sync_mode = self._effective_weather_sync_mode()
+        if sync_mode == "open_meteo_only":
             return None
         cache = self._cached_host_weather_by_place
         now = now_utc or datetime.now(timezone.utc)
@@ -506,7 +617,7 @@ class StateSnapshotMixin(MapServiceBase):
             else str(raw_def_city or "").strip()
         )
         cache_key = (self.private_owner(world.role_id), world.role_id, world.world_id, place.place_id,
-                     place.city, place.lat, place.lng, eff_tz)
+                     place.city, place.lat, place.lng, eff_tz, sync_mode)
         host_w = companion_snapshot.get("weather") if isinstance(companion_snapshot, Mapping) else None
         with self._weather_observation_lock:
             cached = cache.get(cache_key)
@@ -537,6 +648,7 @@ class StateSnapshotMixin(MapServiceBase):
             tz_name=eff_tz,
             now_utc=now_utc,
             max_age_seconds=5400.0,
+            sync_mode=sync_mode,
         )
         if resolved is not None:
             with self._weather_observation_lock:
@@ -549,6 +661,501 @@ class StateSnapshotMixin(MapServiceBase):
                     cache[cache_key] = resolved
                     self.weather_service.note_change()
         return resolved
+
+    @staticmethod
+    def _weather_cache_key(world: World, place: PlaceNode, eff_tz: str) -> str:
+        """Canonical Open-Meteo weather cache key shared across snapshot, settings, and spatial hooks."""
+        return f"{world.role_id}:{world.world_id}:{place.place_id}:{eff_tz}"
+
+    def _resolve_place_weather_sync(
+        self,
+        *,
+        world: World,
+        place: PlaceNode,
+        eff_tz: str,
+        companion_snapshot: Mapping[str, Any] | None = None,
+        now_utc: datetime | None = None,
+        skip_host_reentry: bool = False,
+        scope_kind: str = "private",
+    ) -> WeatherInfo:
+        is_group = str(scope_kind or "private").strip().lower() == "group"
+        comp_snap = (
+            {}
+            if is_group
+            else (
+                dict(companion_snapshot)
+                if isinstance(companion_snapshot, Mapping)
+                else ({} if skip_host_reentry else self._get_companion_snapshot_safe(role_id=world.role_id))
+            )
+        )
+        host_w = (
+            None
+            if is_group
+            else self._resolve_host_weather_if_fresh(
+                world=world,
+                place=place,
+                eff_tz=eff_tz,
+                companion_snapshot=comp_snap,
+                now_utc=now_utc,
+                allow_cached_host=skip_host_reentry,
+            )
+        )
+        return (
+            host_w
+            or self.weather_service.get_weather_sync(
+                lat=place.lat,
+                lng=place.lng,
+                tz_name=eff_tz,
+                city=place.city or ("" if (place.kind or "").strip().lower() in ("", "wishlist") or not place.place_id else place.name),
+                world_mode=world.mode,
+                cache_key=self._weather_cache_key(world, place, eff_tz),
+                now_utc=now_utc,
+            )
+        )
+
+    async def _resolve_place_weather_async(
+        self,
+        *,
+        world: World,
+        place: PlaceNode,
+        eff_tz: str,
+        companion_snapshot: Mapping[str, Any] | None = None,
+        now_utc: datetime | None = None,
+        force_refresh: bool = False,
+        scope_kind: str = "private",
+    ) -> WeatherInfo:
+        is_group = str(scope_kind or "private").strip().lower() == "group"
+
+        def _resolve_host_weather_worker() -> WeatherInfo | None:
+            comp_snap = (
+                dict(companion_snapshot)
+                if isinstance(companion_snapshot, Mapping)
+                else self._get_companion_snapshot_safe(role_id=world.role_id)
+            )
+            return self._resolve_host_weather_if_fresh(
+                world=world,
+                place=place,
+                eff_tz=eff_tz,
+                companion_snapshot=comp_snap,
+                now_utc=now_utc,
+            )
+
+        host_w = None if is_group else await asyncio.to_thread(_resolve_host_weather_worker)
+        if host_w is not None:
+            return host_w
+        return await self.weather_service.get_weather(
+            lat=place.lat,
+            lng=place.lng,
+            tz_name=eff_tz,
+            city=place.city or ("" if (place.kind or "").strip().lower() in ("", "wishlist") or not place.place_id else place.name),
+            world_mode=world.mode,
+            cache_key=self._weather_cache_key(world, place, eff_tz),
+            now_utc=now_utc,
+            force_refresh=force_refresh,
+        )
+
+    def _sanitize_group_context(
+        self,
+        world: World,
+        presence: PresenceState,
+        place: PlaceNode,
+    ) -> tuple[PresenceState, PlaceNode, bool]:
+        """Sanitize group-scoped presence, wishlist place, and wishlist transit BEFORE tz/weather/engine/snapshot resolution."""
+        is_wishlist = (place.kind or "").strip().lower() == "wishlist"
+        raw_def_city = getattr(world, "default_city", None)
+        raw_def_center = getattr(world, "default_center", None)
+        def_lat = (
+            raw_def_city.get("lat")
+            if isinstance(raw_def_city, Mapping) and raw_def_city.get("lat") is not None
+            else (raw_def_center.get("lat") if isinstance(raw_def_center, Mapping) else None)
+        )
+        def_lng = (
+            raw_def_city.get("lng")
+            if isinstance(raw_def_city, Mapping) and raw_def_city.get("lng") is not None
+            else (raw_def_center.get("lng") if isinstance(raw_def_center, Mapping) else None)
+        )
+        try:
+            safe_lat = float(def_lat) if def_lat is not None else 0.0
+            safe_lng = float(def_lng) if def_lng is not None else 0.0
+        except (TypeError, ValueError):
+            safe_lat, safe_lng = 0.0, 0.0
+        def_tz = (
+            str(raw_def_city.get("timezone") or "").strip()
+            if isinstance(raw_def_city, Mapping)
+            else ""
+        ) or str(self.config.get("default_timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+
+        transit_has_wishlist = is_wishlist
+        raw_transit = presence.transit if isinstance(presence.transit, Mapping) else None
+        if raw_transit is not None and not transit_has_wishlist:
+            for ep_key in ("from_place_id", "to_place_id"):
+                ep_pid = str(raw_transit.get(ep_key) or "").strip()
+                if not ep_pid:
+                    continue
+                try:
+                    ep_pl = self.storage.get_place(world.world_id, ep_pid)
+                except Exception:
+                    ep_pl = None
+                if ep_pl is not None and (ep_pl.kind or "").strip().lower() == "wishlist":
+                    transit_has_wishlist = True
+                    break
+
+        safe_presence = replace(
+            presence,
+            co_present=False,
+            co_present_expires_at="",
+            presence_mode="observing",
+            activity="正在路上" if presence.state == "commuting" else "停留中",
+            status_line="",
+            custom_mood_note="",
+            last_slice_text="",
+            pending_arrival_prompt=None,
+            queued_next_place_id=None,
+            queue_revision="",
+        )
+        if transit_has_wishlist and raw_transit is not None:
+            safe_presence = replace(
+                safe_presence,
+                transit=None,
+                current_lat=safe_lat,
+                current_lng=safe_lng,
+            )
+        safe_place = place
+        if is_wishlist:
+            safe_place = replace(
+                place,
+                place_id="",
+                name="旅途中",
+                kind="",
+                city="",
+                region_name="",
+                summary="",
+                subtitle="",
+                visual_brief="",
+                backdrop_key="",
+                backdrop_url="",
+                indoor_or_outdoor="outdoor",
+                tags=[],
+                canvas_x=0.5,
+                canvas_y=0.5,
+                lat=safe_lat,
+                lng=safe_lng,
+                timezone=def_tz,
+                indoor_space_id=None,
+            )
+            safe_presence = replace(
+                safe_presence,
+                current_place_id="",
+                room_id=None,
+                current_lat=safe_lat,
+                current_lng=safe_lng,
+            )
+        return safe_presence, safe_place, is_wishlist
+
+    @role_scoped
+    def get_weather_sync_diagnostics(
+        self,
+        *,
+        role_id: str | None = None,
+        world_id: str | None = None,
+        scope: str = "private",
+        companion_snapshot: Mapping[str, Any] | None = None,
+        active_weather: Mapping[str, Any] | WeatherInfo | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Build plain-Chinese Weather Sync diagnostics for the Map UI & linkage card."""
+        is_group = str(scope or "private").strip().lower() == "group"
+        rid, world, presence, place = self.resolve_active_context(
+            role_id=role_id, world_id=world_id, auto_advance_commute=False
+        )
+        is_wishlist_place = (place.kind or "").strip().lower() == "wishlist"
+        if is_group:
+            presence, place, is_wishlist_place = self._sanitize_group_context(world, presence, place)
+        comp_snap = (
+            {}
+            if is_group
+            else (
+                dict(companion_snapshot)
+                if isinstance(companion_snapshot, Mapping)
+                else (self._get_companion_snapshot_safe(role_id=rid) or {})
+            )
+        )
+        eff_tz = self._resolve_role_display_timezone(place, snapshot=comp_snap)
+        sync_mode = self._effective_weather_sync_mode()
+        mode_labels = {
+            "auto_match": "智能同城同步（同城/25km 内自动与陪伴小屋一致）",
+            "follow_companion": "始终跟随陪伴小屋天气",
+            "open_meteo_only": "仅用地图独立实时天气（Open-Meteo）",
+        }
+        w_dict: dict[str, Any]
+        if isinstance(active_weather, WeatherInfo):
+            w_dict = active_weather.to_dict()
+        elif isinstance(active_weather, Mapping):
+            w_dict = dict(active_weather)
+        else:
+            w_obj = self._resolve_place_weather_sync(
+                world=world,
+                place=place,
+                eff_tz=eff_tz,
+                companion_snapshot=comp_snap,
+                scope_kind="group" if is_group else "private",
+            )
+            w_dict = w_obj.to_dict()
+
+        src_raw = str(w_dict.get("source") or "fallback").strip().lower()
+        if src_raw.startswith("host"):
+            src_code = "host"
+            src_label = "与陪伴小屋同源"
+        elif src_raw == "open-meteo:stale_cache":
+            src_code = "live"
+            src_label = "沿用近期实况缓存 (Open-Meteo)"
+        elif "open-meteo" in src_raw or src_raw == "live":
+            src_code = "live"
+            src_label = "地图实时天气 (Open-Meteo)"
+        else:
+            src_code = "fallback"
+            src_label = "离线气候估算"
+
+        if is_group:
+            return {
+                "mode": sync_mode,
+                "mode_label": mode_labels.get(sync_mode, sync_mode),
+                "active_source": src_raw,
+                "active_source_code": src_code,
+                "active_source_label": src_label,
+                "active_condition": str(w_dict.get("condition") or ""),
+                "active_temperature_c": w_dict.get("temperature_c"),
+                "map_city": "" if is_wishlist_place else str(place.city or place.name or ""),
+                "world_mode": world.mode,
+            }
+
+        binding = self._private_chat_binding_info()
+        perms = binding.get("permissions") if isinstance(binding.get("permissions"), Mapping) else None
+        connected = bool(self._companion_connected_fn()) or bool(binding.get("host_connected"))
+        granted_set = {str(c).strip() for c in (perms.get("granted") or ()) if str(c).strip()} if perms else set()
+        context_granted = bool(
+            connected and (bool(perms.get("bound")) and "role_context.read" in granted_set if perms else True)
+        )
+        raw_def_city = getattr(world, "default_city", None)
+        home_city_name = (
+            str(raw_def_city.get("name") or "").strip()
+            if isinstance(raw_def_city, Mapping)
+            else str(raw_def_city or "").strip()
+        )
+        is_home_city = bool(
+            (place.kind or "").strip().lower() == "home"
+            or (place.fog_state or "").strip().lower() == "home"
+            or (place.city and home_city_name and place.city.strip().lower() == home_city_name.lower())
+        )
+        host_w = comp_snap.get("weather") if isinstance(comp_snap.get("weather"), Mapping) else None
+        match_diag = diagnose_host_weather_match(
+            host_w,
+            place_city=place.city,
+            place_name=place.name,
+            place_id=place.place_id,
+            place_timezone=place.timezone,
+            place_lat=place.lat,
+            place_lng=place.lng,
+            home_city=home_city_name,
+            is_home_city=is_home_city,
+            tz_name=eff_tz,
+            max_age_seconds=5400.0,
+            sync_mode=sync_mode,
+            world_mode=world.mode,
+        )
+
+        if world.mode != "real":
+            match_status = "virtual_world"
+            status_badge = "虚拟世界气候"
+            diagnosis_zh = match_diag["reason_zh"]
+        elif sync_mode == "open_meteo_only":
+            match_status = "open_meteo_only"
+            status_badge = "独立实时天气" if src_code == "live" else "离线气候估算"
+            diagnosis_zh = (
+                match_diag["reason_zh"]
+                if src_code == "live"
+                else "当前设为独立 Open-Meteo 天气，但暂未连上气象接口，已暂用离线估算；请检查网络/代理后点「立即同步并测试」。"
+            )
+        elif not connected:
+            match_status = "companion_disconnected"
+            status_badge = "独立运行 · 实时天气" if src_code == "live" else "独立运行 · 离线估算"
+            diagnosis_zh = (
+                "当前未连接陪伴小屋，地图正在使用免费免密钥 Open-Meteo 实时天气。"
+                if src_code == "live"
+                else "当前未连接陪伴小屋且未能访问 Open-Meteo，已暂用离线气候估算；可在下方代理设置填好网络代理后点「立即同步并测试」。"
+            )
+        elif not context_granted:
+            match_status = "permission_missing"
+            status_badge = "待开启小屋授权"
+            diagnosis_zh = "已发现陪伴小屋，但尚未授权「日程、天气与主题 (role_context.read)」；请先前往陪伴小屋「行动 → 外部插件授权」勾选确认。"
+        elif match_diag["matched"] and src_code == "host":
+            match_status = "synced_from_companion"
+            status_badge = "已与陪伴小屋同步"
+            diagnosis_zh = match_diag["reason_zh"]
+        elif match_diag["code"] == "city_mismatch":
+            match_status = "city_mismatch"
+            status_badge = "跨城未覆盖（可一键跟随）"
+            diagnosis_zh = match_diag["reason_zh"]
+        elif match_diag["code"] == "station_mismatch":
+            match_status = "station_mismatch"
+            status_badge = "绑定站点不同（可一键跟随）"
+            diagnosis_zh = match_diag["reason_zh"]
+        elif match_diag["code"] == "no_host_weather":
+            match_status = "host_weather_empty"
+            status_badge = "小屋暂无实况缓存"
+            diagnosis_zh = match_diag["reason_zh"]
+        elif match_diag["code"] == "host_weather_stale":
+            match_status = "host_weather_stale"
+            status_badge = "小屋天气缓存已过期"
+            diagnosis_zh = match_diag["reason_zh"]
+        elif src_code == "live":
+            match_status = "live_open_meteo"
+            status_badge = "地图实时天气"
+            diagnosis_zh = (
+                "本次已使用地图内置 Open-Meteo 实时天气。"
+                if match_diag["matched"]
+                else (match_diag["reason_zh"] or "当前使用地图内置 Open-Meteo 实时天气。")
+            )
+        else:
+            match_status = "offline_fallback"
+            status_badge = "离线气候估算"
+            diagnosis_zh = (
+                "暂未采用陪伴天气且 Open-Meteo 未响应，已暂用离线估算；请检查网络或代理后重试。"
+                if match_diag["matched"]
+                else (match_diag["reason_zh"] or "暂未收到陪伴天气且 Open-Meteo 未响应，已暂用离线估算；请检查网络或代理后重试。")
+            )
+
+        return {
+            "mode": sync_mode,
+            "mode_label": mode_labels.get(sync_mode, sync_mode),
+            "active_source": src_raw,
+            "active_source_code": src_code,
+            "active_source_label": src_label,
+            "active_condition": str(w_dict.get("condition") or ""),
+            "active_temperature_c": w_dict.get("temperature_c"),
+            "active_fetched_at": str(w_dict.get("fetched_at") or ""),
+            "active_valid_until": str(w_dict.get("valid_until") or ""),
+            "map_city": str(place.city or home_city_name or place.name or ""),
+            "map_place_name": str(place.name or ""),
+            "map_timezone": eff_tz,
+            "world_mode": world.mode,
+            "companion_connected": connected,
+            "context_permission_granted": context_granted,
+            "host_weather_present": bool(host_w),
+            "host_location": match_diag["host_location"],
+            "host_provider": match_diag["host_provider"],
+            "host_condition": match_diag["host_condition"],
+            "host_temperature_c": match_diag["host_temperature_c"],
+            "host_observed_at": match_diag["host_observed_at"],
+            "host_age_minutes": match_diag["host_age_minutes"],
+            "distance_km": match_diag["distance_km"],
+            "match_status": match_status,
+            "match_code": match_diag["code"],
+            "status_badge": status_badge,
+            "diagnosis_zh": diagnosis_zh,
+            "can_switch_follow_companion": bool(
+                match_status in ("city_mismatch", "station_mismatch") and sync_mode == "auto_match"
+            ),
+            "needs_cottage_auth": bool(match_status == "permission_missing"),
+        }
+
+    @role_scoped
+    async def sync_weather_now(
+        self,
+        *,
+        role_id: str | None = None,
+        world_id: str | None = None,
+        scope: str = "private",
+        mode: str | None = None,
+        force_open_meteo: bool = False,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Force-refresh weather from Companion snapshot and/or Open-Meteo and return live diagnostics."""
+        if str(scope or "private").strip().lower() != "private":
+            raise PermissionError("仅私聊主人窗口可以手动同步与调整天气。")
+        if mode is not None and str(mode).strip():
+            raw_mode = str(mode).strip().lower()
+            if raw_mode not in ("auto_match", "follow_companion", "open_meteo_only"):
+                raise ValueError(
+                    f"不支持的天气同步策略：{raw_mode}（可选 auto_match / follow_companion / open_meteo_only）。"
+                )
+            norm_mode = normalize_weather_sync_mode(raw_mode)
+            if norm_mode != self._effective_weather_sync_mode():
+                patch: dict[str, Any] = {"weather_sync_mode": norm_mode, "scope": "private"}
+                if world_id:
+                    patch["world_id"] = world_id
+                if role_id:
+                    patch["role_id"] = role_id
+                await self.update_settings(patch, skip_weather_warmup=True)
+
+        self.clear_host_weather_cache()
+        self.weather_service.invalidate_active_cache()
+
+        def _load_fresh_ctx():
+            r_id, w, pres, pl = self.resolve_active_context(role_id=role_id, world_id=world_id)
+            snap_c = self._get_companion_snapshot_safe(role_id=r_id)
+            tz_name = self._resolve_role_display_timezone(pl, snapshot=snap_c)
+            return r_id, w, pres, pl, snap_c, tz_name
+
+        rid, world, presence, place, comp_snap, eff_tz = await asyncio.to_thread(_load_fresh_ctx)
+        w_info: WeatherInfo
+        if force_open_meteo:
+            w_info = await self.weather_service.get_weather(
+                lat=place.lat,
+                lng=place.lng,
+                tz_name=eff_tz,
+                city=place.city or place.name,
+                world_mode=world.mode,
+                cache_key=self._weather_cache_key(world, place, eff_tz),
+                force_refresh=True,
+            )
+        else:
+            w_info = await self._resolve_place_weather_async(
+                world=world,
+                place=place,
+                eff_tz=eff_tz,
+                companion_snapshot=comp_snap,
+                force_refresh=True,
+            )
+
+        snapshot = await asyncio.to_thread(
+            self._build_snapshot_sync,
+            world=world,
+            presence=presence,
+            place=place,
+            weather=w_info,
+            scope_kind="private",
+            companion_snapshot=comp_snap,
+        )
+        diag = await asyncio.to_thread(
+            self.get_weather_sync_diagnostics,
+            role_id=rid,
+            world_id=world.world_id,
+            scope="private",
+            companion_snapshot=comp_snap,
+            active_weather=w_info,
+        )
+        self._schedule_broadcast(
+            "scene_update",
+            {
+                "role_id": rid,
+                "world_id": world.world_id,
+                "scene_snapshot": snapshot.to_dict(),
+                "weather_diagnostics": diag,
+                "reason": "weather_sync",
+            },
+        )
+        pub_cfg = await asyncio.to_thread(self._config_for_world, world, "private")
+        synced_from_companion = str(w_info.source or "").lower().startswith("host")
+        return {
+            "ok": True,
+            "synced_from_companion": synced_from_companion,
+            "weather": w_info.to_dict(),
+            "weather_diagnostics": diag,
+            "scene_snapshot": snapshot.to_dict(),
+            "config": pub_cfg,
+            "message": diag.get("diagnosis_zh") or "天气已刷新。",
+        }
 
     def _build_snapshot_sync(
         self,
@@ -565,19 +1172,26 @@ class StateSnapshotMixin(MapServiceBase):
         compact: bool = False,
     ) -> SceneSnapshot:
         is_group = (scope_kind or "private").strip().lower() == "group"
+        if is_group:
+            presence, place, _ = self._sanitize_group_context(world, presence, place)
         comp_snap = (
-            dict(companion_snapshot)
-            if isinstance(companion_snapshot, Mapping)
-            else ({} if skip_host_reentry else self._get_companion_snapshot_safe(role_id=world.role_id))
+            {}
+            if is_group
+            else (
+                dict(companion_snapshot)
+                if isinstance(companion_snapshot, Mapping)
+                else ({} if skip_host_reentry else self._get_companion_snapshot_safe(role_id=world.role_id))
+            )
         )
         eff_tz = self._resolve_role_display_timezone(place, snapshot=comp_snap)
         eff_now_ts = now_utc.timestamp() if isinstance(now_utc, datetime) else None
         sleep_state = self._resolve_sleep_state(
             world.role_id, snapshot=comp_snap, now_ts=eff_now_ts, observe_only=True,
         )
-        w_info = (
-            weather
-            or self._resolve_host_weather_if_fresh(
+        host_w = (
+            None
+            if is_group or weather is not None
+            else self._resolve_host_weather_if_fresh(
                 world=world,
                 place=place,
                 eff_tz=eff_tz,
@@ -585,24 +1199,20 @@ class StateSnapshotMixin(MapServiceBase):
                 now_utc=now_utc,
                 allow_cached_host=skip_host_reentry,
             )
+        )
+        w_info = (
+            weather
+            or host_w
             or self.weather_service.get_weather_sync(
                 lat=place.lat,
                 lng=place.lng,
                 tz_name=eff_tz,
-                city=place.city,
+                city=place.city or ("" if (place.kind or "").strip().lower() in ("", "wishlist") or not place.place_id else place.name),
                 world_mode=world.mode,
-                cache_key=f"{world.role_id}:{world.world_id}:{place.place_id}:{eff_tz}",
+                cache_key=self._weather_cache_key(world, place, eff_tz),
                 now_utc=now_utc,
             )
         )
-        if is_group:
-            presence = replace(
-                presence, co_present=False, co_present_expires_at="", presence_mode="observing",
-                activity="正在路上" if presence.state == "commuting" else "停留中", status_line="",
-                custom_mood_note="", last_slice_text="", pending_arrival_prompt=None, queued_next_place_id=None, queue_revision="",
-            )
-            if place.kind == "wishlist":
-                place = replace(place, name="旅途中", city="", region_name="", summary="", subtitle="")
         indoor = None if compact and not place.indoor_space_id else self._resolve_indoor_for_place(world.world_id, place)
         all_places = [place] if compact else self._visible_places(world.world_id, is_group=is_group)
         discovered_ids = resolve_discovered_place_ids(
@@ -628,7 +1238,7 @@ class StateSnapshotMixin(MapServiceBase):
         if presence.queued_next_place_id:
             qp = next((p for p in all_places if p.place_id == presence.queued_next_place_id), None)
             queued_name = qp.name if qp else presence.queued_next_place_id
-        logs = [] if compact else self.storage.list_journey_logs(
+        logs = [] if (compact or (is_group and not place.place_id)) else self.storage.list_journey_logs(
             world.world_id,
             place_id=place.place_id,
             limit=20,
@@ -704,18 +1314,48 @@ class StateSnapshotMixin(MapServiceBase):
         compact: bool = False,
     ) -> SceneSnapshot:
         is_group = (scope_kind or "private").strip().lower() == "group"
-        comp_snap = (
-            dict(companion_snapshot)
-            if isinstance(companion_snapshot, Mapping)
-            else await asyncio.to_thread(self._get_companion_snapshot_safe, role_id=world.role_id)
-        )
-        eff_tz = self._resolve_role_display_timezone(place, snapshot=comp_snap)
-        host_weather = self._resolve_host_weather_if_fresh(
-            world=world,
-            place=place,
-            eff_tz=eff_tz,
-            companion_snapshot=comp_snap,
-            now_utc=now_utc,
+
+        def _resolve_comp_and_tz() -> tuple[
+            PresenceState,
+            PlaceNode,
+            dict[str, Any],
+            str,
+            WeatherInfo | None,
+            dict[str, Any] | None,
+            dict[str, Any] | None,
+        ]:
+            eff_presence, eff_place = presence, place
+            if is_group:
+                eff_presence, eff_place, _ = self._sanitize_group_context(
+                    world, eff_presence, eff_place
+                )
+            snap_c = (
+                {}
+                if is_group
+                else (
+                    dict(companion_snapshot)
+                    if isinstance(companion_snapshot, Mapping)
+                    else self._get_companion_snapshot_safe(role_id=world.role_id)
+                )
+            )
+            tz_name = self._resolve_role_display_timezone(eff_place, snapshot=snap_c)
+            host_w = (
+                None
+                if is_group
+                else self._resolve_host_weather_if_fresh(
+                    world=world,
+                    place=eff_place,
+                    eff_tz=tz_name,
+                    companion_snapshot=snap_c,
+                    now_utc=now_utc,
+                )
+            )
+            l_ctx = None if (compact or is_group) else self._active_user_live_context()
+            u_home = None if (compact or is_group) else self._user_home_dict()
+            return eff_presence, eff_place, snap_c, tz_name, host_w, l_ctx, u_home
+
+        presence, place, comp_snap, eff_tz, host_weather, live_ctx, user_home = await asyncio.to_thread(
+            _resolve_comp_and_tz
         )
         role_weather_coro = (
             None
@@ -724,16 +1364,14 @@ class StateSnapshotMixin(MapServiceBase):
                 lat=place.lat,
                 lng=place.lng,
                 tz_name=eff_tz,
-                city=place.city,
+                city=place.city or ("" if (place.kind or "").strip().lower() in ("", "wishlist") or not place.place_id else place.name),
                 world_mode=world.mode,
-                cache_key=f"{world.role_id}:{world.world_id}:{place.place_id}:{eff_tz}",
+                cache_key=self._weather_cache_key(world, place, eff_tz),
                 now_utc=now_utc,
             )
         )
         user_weather_coro = None
         if not compact and not is_group:
-            live_ctx = self._active_user_live_context()
-            user_home = self._user_home_dict()
             eff_user_tz = str(
                 (user_home or {}).get("timezone")
                 or self.config.get("user_home_timezone")
@@ -1140,6 +1778,9 @@ class StateSnapshotMixin(MapServiceBase):
 
         def _load_ctx_and_comp() -> tuple[str, World, PresenceState, PlaceNode, dict[str, Any]]:
             r_id, w, pres, pl = self.resolve_active_context(role_id, world_id)
+            if is_group:
+                pres, pl, _ = self._sanitize_group_context(w, pres, pl)
+                return r_id, w, pres, pl, {}
             return r_id, w, pres, pl, self._get_companion_snapshot_safe(role_id=r_id)
 
         rid, world, presence, place, comp_snap = await asyncio.to_thread(_load_ctx_and_comp)
@@ -1182,6 +1823,7 @@ class StateSnapshotMixin(MapServiceBase):
                 weather=snapshot.weather,
             )
             places, edges, indoor_spaces = self._visible_topology(world, is_group=is_group)
+            allowed_place_ids = {p.place_id for p in places} if is_group else None
             photo_pins = self._filter_real_photo_pins(
                 self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=not is_group)
             )
@@ -1190,6 +1832,9 @@ class StateSnapshotMixin(MapServiceBase):
                 include_private=not is_group,
                 role_id=rid,
             )
+            if allowed_place_ids is not None:
+                photo_pins = [p for p in photo_pins if p.place_id in allowed_place_ids]
+                place_memories = [m for m in place_memories if m.place_id in allowed_place_ids]
             scene_art = None if is_group else self._scene_art_meta(snapshot)
             snap_dict = public_snapshot(snapshot.to_dict()) if is_group else snapshot.to_dict()
             if scene_art and scene_art.get("has_art"):
@@ -1206,11 +1851,15 @@ class StateSnapshotMixin(MapServiceBase):
                 indoor_spaces=indoor_spaces,
                 presence=presence,
             )
-            indoor_spaces_payload = self._serialize_indoor_spaces_with_presence(
-                indoor_spaces, places=places, presence=presence, snapshot=snapshot,
-                activity=stage2["spatial_activity"],
+            indoor_spaces_payload = (
+                []
+                if is_group
+                else self._serialize_indoor_spaces_with_presence(
+                    indoor_spaces, places=places, presence=presence, snapshot=snapshot,
+                    activity=stage2["spatial_activity"],
+                )
             )
-            ui_prefs_data = self.get_ui_prefs()
+            ui_prefs_data = {} if is_group else self.get_ui_prefs()
             all_worlds_list = [world] if is_group else self.storage.list_worlds(rid)
             dismissed_hints = set(ui_prefs_data.get("dismissed_hints") or [])
             default_preset_id = str(self.config.get("default_preset") or "modern_apartment").strip()
@@ -1230,10 +1879,25 @@ class StateSnapshotMixin(MapServiceBase):
             binding = {} if is_group else self._private_chat_binding_info()
             permissions = binding.pop("permissions", None)
             role_activities = binding.pop("activities", [])
+            home_space_id = str((stage2.get("cottage_room_sync") or {}).get("space_id") or "")
             bridge_tier, linkage_status, linkage_diagnostics = self._resolve_linkage_state(
                 is_group=is_group,
                 binding=binding,
                 permissions=permissions,
+                role_id=rid,
+                world_id=world.world_id,
+                space_id=home_space_id,
+            )
+            weather_diag = (
+                None
+                if is_group
+                else self.get_weather_sync_diagnostics(
+                    role_id=rid,
+                    world_id=world.world_id,
+                    scope="private",
+                    companion_snapshot=comp_snap,
+                    active_weather=snapshot.weather,
+                )
             )
             user_av = None if is_group else self._user_avatar_meta(rid)
             return {
@@ -1257,7 +1921,11 @@ class StateSnapshotMixin(MapServiceBase):
                 "scene_snapshot": snap_dict,
                 "weather_revision": weather_revision,
                 "live_mood": self._serialize_live_mood_for_response(snap_dict),
-                "ambient_soundscape": self.get_ambient_soundscape(role_id=rid, world_id=world.world_id),
+                "ambient_soundscape": (
+                    {"playing": False, "track": "mute", "track_label": "静音", "updated_at": ""}
+                    if is_group
+                    else self.get_ambient_soundscape(role_id=rid, world_id=world.world_id)
+                ),
                 "timeline": self._build_timeline(world, presence, include_private=not is_group),
                 "photo_pins": [
                     enrich_photo_pin_dict(p.to_dict(), meta_map=photo_meta_map, places_by_id=places_by_id)
@@ -1280,6 +1948,7 @@ class StateSnapshotMixin(MapServiceBase):
                 "bridge_tier": bridge_tier,
                 "linkage_status": linkage_status,
                 "linkage_diagnostics": linkage_diagnostics,
+                "weather_diagnostics": weather_diag,
                 "connected_role_profile": None if is_group else {
                     "connected": bool(role_prof["connected"]),
                     "role_id": role_prof["role_id"],
@@ -1351,6 +2020,9 @@ class StateSnapshotMixin(MapServiceBase):
 
         def _load_ctx_and_comp() -> tuple[str, World, PresenceState, PlaceNode, dict[str, Any]]:
             r_id, w, pres, pl = self.resolve_active_context(role_id, world_id)
+            if is_group:
+                pres, pl, _ = self._sanitize_group_context(w, pres, pl)
+                return r_id, w, pres, pl, {}
             return r_id, w, pres, pl, self._get_companion_snapshot_safe(role_id=r_id)
 
         rid, world, presence, place, comp_snap = await asyncio.to_thread(_load_ctx_and_comp)
@@ -1392,9 +2064,13 @@ class StateSnapshotMixin(MapServiceBase):
                 indoor_spaces=indoor_spaces,
                 presence=presence,
             )
-            indoor_spaces_payload = self._serialize_indoor_spaces_with_presence(
-                indoor_spaces, places=places, presence=presence, snapshot=snapshot,
-                activity=stage2["spatial_activity"],
+            indoor_spaces_payload = (
+                []
+                if is_group
+                else self._serialize_indoor_spaces_with_presence(
+                    indoor_spaces, places=places, presence=presence, snapshot=snapshot,
+                    activity=stage2["spatial_activity"],
+                )
             )
             wishlist_items = [] if is_group else self.storage.list_wishlist_pins(world.world_id, rid)
             places_payload = self._serialize_places_with_wishlist(
@@ -1403,10 +2079,25 @@ class StateSnapshotMixin(MapServiceBase):
             binding = {} if is_group else self._private_chat_binding_info()
             permissions = binding.pop("permissions", None)
             role_activities = binding.pop("activities", [])
+            home_space_id = str((stage2.get("cottage_room_sync") or {}).get("space_id") or "")
             bridge_tier, linkage_status, linkage_diagnostics = self._resolve_linkage_state(
                 is_group=is_group,
                 binding=binding,
                 permissions=permissions,
+                role_id=rid,
+                world_id=world.world_id,
+                space_id=home_space_id,
+            )
+            weather_diag = (
+                None
+                if is_group
+                else self.get_weather_sync_diagnostics(
+                    role_id=rid,
+                    world_id=world.world_id,
+                    scope="private",
+                    companion_snapshot=comp_snap,
+                    active_weather=snapshot.weather,
+                )
             )
             user_av = None if is_group else self._user_avatar_meta(rid)
             return {
@@ -1422,8 +2113,13 @@ class StateSnapshotMixin(MapServiceBase):
                 "presence": public_presence(presence.to_dict()) if is_group else presence.to_dict(),
                 "scene_snapshot": snap_dict,
                 "weather_revision": weather_revision,
+                "weather_diagnostics": weather_diag,
                 "live_mood": self._serialize_live_mood_for_response(snap_dict),
-                "ambient_soundscape": self.get_ambient_soundscape(role_id=world.role_id, world_id=world.world_id),
+                "ambient_soundscape": (
+                    {"playing": False, "track": "mute", "track_label": "静音", "updated_at": ""}
+                    if is_group
+                    else self.get_ambient_soundscape(role_id=world.role_id, world_id=world.world_id)
+                ),
                 "user_home": None if is_group else self._user_home_dict(),
                 "user_live_context": None if is_group else snapshot.user_live_context,
                 "engine_status": engine_status,
@@ -1510,6 +2206,9 @@ class StateSnapshotMixin(MapServiceBase):
 
         def _load_ctx_and_comp() -> tuple[str, World, PresenceState, PlaceNode, dict[str, Any]]:
             r_id, w, pres, pl = self.resolve_active_context(role_id=role_id, world_id=world_id)
+            if is_group:
+                pres, pl, _ = self._sanitize_group_context(w, pres, pl)
+                return r_id, w, pres, pl, {}
             return r_id, w, pres, pl, self._get_companion_snapshot_safe(role_id=r_id)
 
         rid, world, presence, place, comp_snap = await asyncio.to_thread(_load_ctx_and_comp)
@@ -1523,55 +2222,75 @@ class StateSnapshotMixin(MapServiceBase):
 
         def _assemble_summary_sync() -> dict[str, Any]:
             snap_dict = public_snapshot(snap.to_dict()) if is_group else snap.to_dict()
-            indoor_space = self._resolve_indoor_for_place(world.world_id, place)
+            indoor_space = None if is_group else self._resolve_indoor_for_place(world.world_id, place)
             active_room = (
                 indoor_space.find_room(snap.room_id)
                 if indoor_space is not None and snap.room_id
                 else (indoor_space.rooms[0] if indoor_space is not None and indoor_space.rooms else None)
             )
             room_atmo = (
-                format_room_atmosphere(indoor_space, active_room, solar_phase=snap.solar_phase)
-                if snap.status != "commuting"
-                else ""
+                ""
+                if is_group
+                else (
+                    format_room_atmosphere(indoor_space, active_room, solar_phase=snap.solar_phase)
+                    if snap.status != "commuting"
+                    else ""
+                )
             )
             recent_change_fn = getattr(self, "get_recent_room_change", None)
             recent_room_change = (
-                str(recent_change_fn(world.role_id, world.world_id) or "")
-                if callable(recent_change_fn)
-                else ""
+                ""
+                if is_group
+                else (
+                    str(recent_change_fn(world.role_id, world.world_id) or "")
+                    if callable(recent_change_fn)
+                    else ""
+                )
             )
-            past_visit = self.get_cached_past_visit_hint(
-                role_id=rid,
-                world_id=world.world_id,
-                place_id=place.place_id,
-                scope_kind=eff_scope,
+            past_visit = (
+                ""
+                if is_group
+                else self.get_cached_past_visit_hint(
+                    role_id=rid,
+                    world_id=world.world_id,
+                    place_id=place.place_id,
+                    scope_kind=eff_scope,
+                )
             )
 
-            # Upcoming / active itinerary legs
-            raw_legs = self.storage.list_itinerary_legs(world.world_id, rid, limit=12)
-            enriched_legs = self._enrich_itinerary_legs(world.world_id, raw_legs)
-            itinerary_items = [
-                {
-                    "id": leg.get("id", ""),
-                    "place_id": leg.get("place_id", ""),
-                    "place_name": leg.get("place_name", ""),
-                    "room_name": leg.get("room_name", ""),
-                    "title": leg.get("title", ""),
-                    "transit_mode": leg.get("transit_mode", "walk"),
-                    "status": leg.get("status", "planned"),
-                    "planned_depart_at": leg.get("planned_depart_at", ""),
-                    "dwell_minutes": int(leg.get("dwell_minutes") or 45),
-                }
-                for leg in enriched_legs
-                if str(leg.get("status") or "") in ("planned", "departed", "arrived")
-            ][:6]
+            # Upcoming / active itinerary legs (skipped in group scope to avoid wasted SQLite reads)
+            if is_group:
+                itinerary_items = []
+            else:
+                raw_legs = self.storage.list_itinerary_legs(world.world_id, rid, limit=12)
+                enriched_legs = self._enrich_itinerary_legs(world.world_id, raw_legs)
+                itinerary_items = [
+                    {
+                        "id": leg.get("id", ""),
+                        "place_id": leg.get("place_id", ""),
+                        "place_name": leg.get("place_name", ""),
+                        "room_name": leg.get("room_name", ""),
+                        "title": leg.get("title", ""),
+                        "transit_mode": leg.get("transit_mode", "walk"),
+                        "status": leg.get("status", "planned"),
+                        "planned_depart_at": leg.get("planned_depart_at", ""),
+                        "dwell_minutes": int(leg.get("dwell_minutes") or 45),
+                    }
+                    for leg in enriched_legs
+                    if str(leg.get("status") or "") in ("planned", "departed", "arrived")
+                ][:6]
 
-            # Recent journey diary logs
+            all_places = self._visible_places(world.world_id, is_group=is_group)
+
+            # Recent journey diary logs (in group scope, strictly restrict to visible public places)
             raw_logs = self.storage.list_journey_logs(
                 world.world_id,
-                limit=6,
+                limit=20 if is_group else 6,
                 include_private=not is_group,
             )
+            if is_group:
+                allowed_place_ids = {p.place_id for p in all_places}
+                raw_logs = [lg for lg in raw_logs if lg.place_id in allowed_place_ids]
             recent_diary = [
                 {
                     "log_id": lg.log_id,
@@ -1627,7 +2346,6 @@ class StateSnapshotMixin(MapServiceBase):
                         }
                     )
 
-            all_places = self._visible_places(world.world_id, is_group=is_group)
             discovered_ids = set(
                 resolve_discovered_place_ids(
                     all_places,
@@ -1654,24 +2372,46 @@ class StateSnapshotMixin(MapServiceBase):
                 )[:12]
             ]
 
-            w = snap_dict.get("weather") or {}
-            w_cond = str(w.get("condition") or "晴朗")
-            w_temp = round(float(w.get("temperature_c", 16.0)))
-            city_label = snap.city or snap.region or world.name
-            room_seg = f" · {snap.room_name}" if snap.room_name and snap.status != "commuting" else ""
+            w = snap_dict.get("weather") if isinstance(snap_dict.get("weather"), Mapping) else {}
+            w_cond = str(w.get("condition") or "晴朗") if w else ""
+            w_temp = round(float(w.get("temperature_c", 16.0))) if w else None
+            eff_place_id = str(snap_dict.get("place_id") or "") if is_group else snap.place_id
+            eff_place_name = str(snap_dict.get("place_name") or "") if is_group else snap.place_name
+            eff_city = str(snap_dict.get("city") or "") if is_group else snap.city
+            eff_region = str(snap_dict.get("region") or "") if is_group else snap.region
+            eff_room_id = None if is_group else snap.room_id
+            eff_room_name = "" if is_group else snap.room_name
+            eff_status = str(snap_dict.get("status") or snap.status)
+            eff_activity = str(snap_dict.get("activity") or snap.activity)
+            eff_tz = str(snap_dict.get("timezone") or "") if is_group else str(snap_dict.get("timezone") or snap.timezone)
+            eff_local_time = (
+                str(snap_dict.get("local_time_label") or "")
+                if is_group
+                else str(snap_dict.get("local_time_label") or snap.local_time_label)
+            )
+            eff_solar = str(snap_dict.get("solar_phase") or snap.solar_phase)
+            eff_role_name = str(snap_dict.get("role_name") or snap.role_name)
+            city_label = eff_city or eff_region or world.name
+            room_seg = f" · {eff_room_name}" if eff_room_name and eff_status != "commuting" else ""
             lines = [
-                f"🗺️ 陪伴地图 · {snap.role_name}",
-                f"📍 当前位置：{snap.place_name}{room_seg}（{city_label}）",
-                f"🕒 当地时间：{snap.local_time_label} · {w_cond} {w_temp}°C",
-                f"✨ 此刻状态：{snap.activity} · {snap.familiarity_label}",
+                f"🗺️ 陪伴地图 · {eff_role_name}",
+                f"📍 当前位置：{eff_place_name}{room_seg}（{city_label}）",
             ]
+            if eff_local_time or w:
+                w_parts: list[str] = []
+                if eff_local_time:
+                    w_parts.append(eff_local_time)
+                if w:
+                    w_parts.append(f"{w_cond} {w_temp}°C")
+                lines.append(f"🕒 当地时间：{' · '.join(w_parts)}")
+            lines.append(f"✨ 此刻状态：{eff_activity} · {snap.familiarity_label}")
             if is_group:
                 room_atmo, recent_room_change, itinerary_items = "", "", []
             if room_atmo:
                 lines.append(f"🏡 房间氛围：{room_atmo}")
             if recent_room_change:
                 lines.append(f"🪄 最近布置：{recent_room_change}")
-            transit = snap_dict.get("transit") if snap.status == "commuting" and isinstance(snap_dict.get("transit"), Mapping) else None
+            transit = snap_dict.get("transit") if eff_status == "commuting" and isinstance(snap_dict.get("transit"), Mapping) else None
             if transit:
                 prog_pct = max(0, min(100, int(round(float(transit.get("progress", 0.0) or 0.0) * 100.0))))
                 lines.append(
@@ -1690,33 +2430,37 @@ class StateSnapshotMixin(MapServiceBase):
             return {
                 "scope": eff_scope,
                 "role_id": rid,
-                "role_name": snap.role_name,
+                "role_name": eff_role_name,
                 "world_id": world.world_id,
                 "world_name": world.name,
                 "world_mode": world.mode,
-                "place_id": snap.place_id,
-                "place_name": snap.place_name,
-                "city": snap.city,
-                "region": snap.region,
-                "indoor_or_outdoor": snap.indoor_or_outdoor,
-                "room_id": snap.room_id,
-                "room_name": snap.room_name,
+                "place_id": eff_place_id,
+                "place_name": eff_place_name,
+                "city": eff_city,
+                "region": eff_region,
+                "indoor_or_outdoor": str(snap_dict.get("indoor_or_outdoor") or snap.indoor_or_outdoor),
+                "room_id": eff_room_id,
+                "room_name": eff_room_name,
                 "room_atmosphere": room_atmo,
                 "recent_room_change": recent_room_change,
-                "local_time_label": snap.local_time_label,
-                "timezone": snap.timezone,
-                "solar_phase": snap.solar_phase,
-                "weather": {
-                    "condition": w_cond,
-                    "temperature_c": w_temp,
-                    "humidity_pct": int(w.get("humidity_pct", 60)),
-                    "summary": f"{w_cond} {w_temp}°C",
-                },
-                "status": snap.status,
-                "activity": snap.activity,
+                "local_time_label": eff_local_time,
+                "timezone": eff_tz,
+                "solar_phase": eff_solar,
+                "weather": (
+                    {
+                        "condition": w_cond,
+                        "temperature_c": w_temp,
+                        "humidity_pct": int(w.get("humidity_pct", 60)),
+                        "summary": f"{w_cond} {w_temp}°C",
+                    }
+                    if w
+                    else {}
+                ),
+                "status": eff_status,
+                "activity": eff_activity,
                 "status_line": snap_dict.get("status_line", ""),
-                "mood": snap.mood,
-                "mood_label": snap.mood_label,
+                "mood": "" if is_group else snap.mood,
+                "mood_label": "" if is_group else snap.mood_label,
                 "familiarity_label": snap.familiarity_label,
                 "co_present": False if is_group else bool(snap.co_present),
                 "transit": dict(transit) if transit else None,
@@ -1725,8 +2469,8 @@ class StateSnapshotMixin(MapServiceBase):
                 "itinerary": itinerary_items,
                 "recent_diary": recent_diary,
                 "recent_album": recent_album,
-                "indoor_space_name": indoor_space.name if indoor_space is not None else "",
-                "rooms": rooms_list,
+                "indoor_space_name": "" if is_group else (indoor_space.name if indoor_space is not None else ""),
+                "rooms": [] if is_group else rooms_list,
                 "places": places_brief,
                 "render_tier": str(self.config.get("render_tier") or "auto"),
                 "text_card": "\n".join(lines),

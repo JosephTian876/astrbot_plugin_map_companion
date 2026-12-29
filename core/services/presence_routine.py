@@ -37,7 +37,7 @@ from ..sleep_sync import (
     resolve_authoritative_timezone,
 )
 from ..weather_service import compute_timezone_diff_hours, get_local_time_info
-from ..world_models import DEFAULT_ROLE_ID, PlaceNode, PresenceState, World, new_id, utc_now_iso
+from ..world_models import DEFAULT_ROLE_ID, IndoorSpace, PlaceNode, PresenceState, World, new_id, utc_now_iso
 from .base import MapServiceBase
 from .role_scope import role_scoped
 
@@ -538,19 +538,11 @@ class PresenceRoutineMixin(MapServiceBase):
             if needs_commute:
                 existing_edge = self.storage.find_edge(world.world_id, current_place.place_id, target_place.place_id)
                 eff_tz = self._resolve_role_display_timezone(current_place, snapshot=comp_snap)
-                dest_weather = self._resolve_host_weather_if_fresh(
+                dest_weather = self._resolve_place_weather_sync(
                     world=world,
                     place=target_place,
                     eff_tz=eff_tz,
                     companion_snapshot=comp_snap,
-                    now_utc=eff_now,
-                ) or self.weather_service.get_weather_sync(
-                    lat=target_place.lat,
-                    lng=target_place.lng,
-                    tz_name=eff_tz,
-                    city=target_place.city,
-                    world_mode=world.mode,
-                    cache_key=f"{world.world_id}:{target_place.city or target_place.place_id}:{eff_tz}",
                     now_utc=eff_now,
                 )
                 tz_diff = compute_timezone_diff_hours(target_place.timezone, current_place.timezone, eff_now)

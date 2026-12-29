@@ -275,6 +275,8 @@ class MemoryChatService(MapServiceBase):
                 if found is None or (is_group and found.kind == "wishlist"):
                     raise ValueError("该地标不可用，请重新选择。")
                 pl = found
+            if is_group:
+                pres, pl, _ = self._sanitize_group_context(w, pres, pl)
             return w, pres, pl
 
         world, presence, place = await asyncio.to_thread(_resolve_chat_target_sync)
@@ -692,6 +694,8 @@ class MemoryChatService(MapServiceBase):
 
         if visibility not in {"private_pair", "public"}:
             raise ValueError("回忆的可见范围无效。")
+        if (place.kind or "").strip().lower() == "wishlist":
+            visibility = "private_pair"
         # Strict metadata.geo_* schema (never tags!)
         geo_meta: dict[str, Any] = {
             "source_surface": "map_companion",

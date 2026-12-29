@@ -352,13 +352,11 @@ class PresenceItineraryMixin(MapServiceBase):
                 if isinstance(comp_snap, Mapping) and isinstance(comp_snap.get("mood"), Mapping)
                 else None
             )
-            w = self.weather_service.get_weather_sync(
-                lat=current_place.lat,
-                lng=current_place.lng,
-                tz_name=eff_tz,
-                city=current_place.city,
-                world_mode=world.mode,
-                cache_key=f"{world.world_id}:{current_place.city or current_place.place_id}:{eff_tz}",
+            w = self._resolve_place_weather_sync(
+                world=world,
+                place=current_place,
+                eff_tz=eff_tz,
+                companion_snapshot=comp_snap,
             )
             pls = self.storage.list_places(world.world_id)
             sps = self.storage.list_indoor_spaces(world.world_id)
@@ -750,13 +748,10 @@ class PresenceItineraryMixin(MapServiceBase):
             def _departure_candidate_sync() -> dict[str, Any]:
                 try:
                     eff_target_tz = self._resolve_role_display_timezone(target_place)
-                    weather = self.weather_service.get_weather_sync(
-                        lat=target_place.lat,
-                        lng=target_place.lng,
-                        tz_name=eff_target_tz,
-                        city=target_place.city,
-                        world_mode=world.mode,
-                        cache_key=f"{world.world_id}:{target_place.city or target_place.place_id}",
+                    weather = self._resolve_place_weather_sync(
+                        world=world,
+                        place=target_place,
+                        eff_tz=eff_target_tz,
                     )
                     time_info = get_local_time_info(eff_target_tz)
                     cand = self.encounter_engine.build_proactive_candidate(

@@ -101,9 +101,11 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                 raise ValueError(f"Destination place '{to_place_id}' not found")
             edge = self.storage.find_edge(w.world_id, orig.place_id, dest.place_id, mode=requested_mode)
             pls = self.storage.list_places(w.world_id)
-            return r_id, w, pres, orig, dest, edge, pls
+            dest_tz = self._resolve_role_display_timezone(dest)
+            orig_tz = self._resolve_role_display_timezone(orig)
+            return r_id, w, pres, orig, dest, edge, pls, dest_tz, orig_tz
 
-        rid, world, presence, origin, destination, existing_edge, all_places = await asyncio.to_thread(
+        rid, world, presence, origin, destination, existing_edge, all_places, dest_tz, origin_tz = await asyncio.to_thread(
             _load_travel_start_sync
         )
 
@@ -118,17 +120,14 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
         # User explicitly initiated travel — respect manual override in LivingRoutineEngine!
         # Autonomous itinerary/routine commutes set is_autonomous=True so they don't lock themselves out.
         is_autonomous = bool(payload.get("is_autonomous", False))
-        dest_weather = await self.weather_service.get_weather(
-            lat=destination.lat,
-            lng=destination.lng,
-            tz_name=self._resolve_role_display_timezone(destination),
-            city=destination.city,
-            world_mode=world.mode,
-            cache_key=f"{world.world_id}:{destination.city or destination.place_id}",
+        dest_weather = await self._resolve_place_weather_async(
+            world=world,
+            place=destination,
+            eff_tz=dest_tz,
         )
         tz_diff = compute_timezone_diff_hours(destination.timezone, origin.timezone)
         realism = int(self.config.get("commute_realism_level", world.realism_level or 1))
-        origin_local = get_local_time_info(self._resolve_role_display_timezone(origin))
+        origin_local = get_local_time_info(origin_tz)
         origin_hour_float = float(origin_local["local_dt"].hour) + float(origin_local["local_dt"].minute) / 60.0
         plan = self.routing_engine.plan_route(
             origin,
@@ -444,13 +443,10 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             self.storage.upsert_world(world)
 
         eff_dest_tz = self._resolve_role_display_timezone(updated_dest)
-        weather = weather_override or self.weather_service.get_weather_sync(
-            lat=updated_dest.lat,
-            lng=updated_dest.lng,
-            tz_name=eff_dest_tz,
-            city=updated_dest.city,
-            world_mode=world.mode,
-            cache_key=f"{world.world_id}:{updated_dest.city or updated_dest.place_id}",
+        weather = weather_override or self._resolve_place_weather_sync(
+            world=world,
+            place=updated_dest,
+            eff_tz=eff_dest_tz,
         )
         time_info = get_local_time_info(eff_dest_tz)
 
@@ -461,12 +457,14 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             try:
                 recent_logs = self.storage.list_journey_logs(world.world_id, limit=6, include_private=True)
                 recent_slices = [lg.slice_text for lg in recent_logs if lg.slice_text]
-                arc_state, _ = self._ensure_story_arc_sync(world)
+                world_places = self.storage.list_places(world.world_id)
+                arc_state, _ = self._ensure_story_arc_sync(world, places=world_places, place=updated_dest)
                 story_line = render_story_arc_line(
                     arc_state,
                     place=updated_dest,
                     weather=weather,
                     recent_slices=recent_slices,
+                    places_by_id={p.place_id: p for p in world_places},
                 )
             except Exception:
                 story_line = ""
@@ -553,7 +551,7 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             weather_summary=weather.short_summary(),
             slice_text=slice_text or "",
             mode=mode,
-            visibility="public",
+            visibility="private_pair" if (updated_dest.kind or "").strip().lower() == "wishlist" else "public",
         )
         self.storage.add_journey_log(log)
         if not authorized:
@@ -863,13 +861,10 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
 
             dest_id = str(fresh_presence.transit.get("to_place_id") or current_place.place_id)
             dest_place = (await asyncio.to_thread(self.storage.get_place, world.world_id, dest_id)) or current_place
-            dest_weather = await self.weather_service.get_weather(
-                lat=dest_place.lat,
-                lng=dest_place.lng,
-                tz_name=self._resolve_role_display_timezone(dest_place),
-                city=dest_place.city,
-                world_mode=world.mode,
-                cache_key=f"{world.world_id}:{dest_place.city or dest_place.place_id}",
+            dest_weather = await self._resolve_place_weather_async(
+                world=world,
+                place=dest_place,
+                eff_tz=self._resolve_role_display_timezone(dest_place),
             )
             # Re-check after awaiting network weather so concurrent tick/arrive never double-logs!
             pending_caps: list[dict[str, Any]] = []
@@ -1203,13 +1198,12 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
             if action == "join" and not is_group:
                 rm_obj = in_sp.find_room(upd.room_id) if (in_sp and upd.room_id) else None
                 rm_suffix = f"（{rm_obj.name}）" if rm_obj else ""
-                w_sync = self.weather_service.get_weather_sync(
-                    lat=t_place.lat,
-                    lng=t_place.lng,
-                    tz_name=self._resolve_role_display_timezone(t_place),
-                    city=t_place.city,
-                    world_mode=world.mode,
-                    cache_key=f"{world.world_id}:{t_place.city or t_place.place_id}",
+                join_tz = self._resolve_role_display_timezone(t_place)
+                w_sync = self._resolve_place_weather_sync(
+                    world=world,
+                    place=t_place,
+                    eff_tz=join_tz,
+                    scope_kind="private",
                 )
                 join_log = JourneyLog(
                     log_id=new_id("log"),
@@ -1374,12 +1368,11 @@ class PresenceTravelService(PresenceRoutineMixin, PresenceItineraryMixin):
                     dest_place = await asyncio.to_thread(self.storage.get_place, world.world_id, dest_id)
                     weather = None
                     if dest_place is not None:
-                        weather = await self.weather_service.get_weather(
-                            lat=dest_place.lat,
-                            lng=dest_place.lng,
-                            tz_name=self._resolve_role_display_timezone(dest_place),
-                            city=dest_place.city,
-                            world_mode=world.mode,
+                        dest_tz = await asyncio.to_thread(self._resolve_role_display_timezone, dest_place)
+                        weather = await self._resolve_place_weather_async(
+                            world=world,
+                            place=dest_place,
+                            eff_tz=dest_tz,
                         )
                     # Double-check state inside lock after awaiting weather
                     tick_pending_caps: list[dict[str, Any]] = []

@@ -14,7 +14,7 @@ from typing import Any
 
 from ..coord_transform import haversine_km
 from ..fog_of_war import WORLD_FAMILIARITY_LABELS, resolve_discovered_place_ids
-from ..world_models import PlaceNode, TransitEdge, new_id, utc_now_iso
+from ..world_models import PlaceNode, PresenceState, TransitEdge, World, new_id, utc_now_iso
 from ..world_editor import WorldEdit, backdrop_revision, edge_from_patch, primary_home, world_revision
 from ..world_snapshots import capture_world_snapshot
 from ..world_vision import analyze_world_map_with_vision
@@ -52,6 +52,8 @@ class WorldEditingMixin(MapServiceBase):
 
     async def update_world_anchors(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Persist interactively dragged room anchors (indoor) or landmark pins (vector map)."""
+        if self._normalize_scope(payload) != "private":
+            raise PermissionError("群聊模式下禁止修改地标或房间锚点。")
         target = str(payload.get("target") or "indoor").strip().lower()
         if target not in ("indoor", "vector"):
             raise ValueError("target 仅支持 indoor 或 vector。")

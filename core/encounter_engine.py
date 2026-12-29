@@ -53,81 +53,50 @@ _DAY_SOLAR = frozenset({"dawn", "morning", "afternoon"})
 _EVENING_SOLAR = frozenset({"dusk", "blue_hour", "night"})
 _NON_MODERN_GENRES = frozenset({"ancient", "historical", "fantasy", "scifi"})
 
+# Compact physically-gated offline fallback catalog (online LLM/story-arc lines take priority).
 SLICE_CATALOG: tuple[SliceTemplate, ...] = (
-    # --- Indoor + snow ---
+    # --- Indoor precipitation & time buckets ---
     SliceTemplate(
-        template_id="indoor_studio_snow",
-        text="室内暖意融融，落地窗外正飘着细雪，远处街角的路灯在雪雾里泛起淡淡光晕。",
-        place_kinds=frozenset({"concert_hall", "studio", "landmark", "atelier", "tower"}),
+        template_id="indoor_snow_calm",
+        text="窗玻璃外正飘着细雪，屋里暖灯安静亮着，室内温润而平静。",
+        place_kinds=frozenset({"home", "hotel", "cottage", "dorm", "cafe", "bookstore", "teahouse", "library", "concert_hall", "studio", "landmark", "atelier", "tower"}),
         allowed_io=frozenset({"indoor"}),
         allowed_solar=_ALL_SOLAR,
         allowed_weather=PRECIP_SNOW_CODES,
-        personality_tags=frozenset({"music", "art", "creative", "atelier", "cozy", "urban"}),
+        personality_tags=frozenset({"cozy", "quiet", "music", "art", "reading", "modern", "urban", "coastal", "courtyard"}),
+        excluded_genres=frozenset({"scifi"}),
     ),
-    SliceTemplate(
-        template_id="indoor_home_snow",
-        text="窗玻璃上凝了一层薄薄的冬雾，屋里暖灯安静亮着，室内温润而平静。",
-        place_kinds=frozenset({"home", "hotel", "cottage", "dorm"}),
-        allowed_io=frozenset({"indoor"}),
-        allowed_solar=_ALL_SOLAR,
-        allowed_weather=PRECIP_SNOW_CODES,
-        personality_tags=frozenset({"cozy", "quiet", "modern", "coastal", "courtyard"}),
-        excluded_genres=frozenset({"scifi", "ancient"}),
-    ),
-    SliceTemplate(
-        template_id="indoor_cafe_snow",
-        text="窗外街巷安静落着细雪，玻璃窗内暖光融融，空气里浮动着淡淡烘焙与咖啡香。",
-        place_kinds=frozenset({"cafe", "bookstore", "teahouse", "library"}),
-        allowed_io=frozenset({"indoor"}),
-        allowed_solar=_ALL_SOLAR,
-        allowed_weather=PRECIP_SNOW_CODES,
-        personality_tags=frozenset({"quiet", "cozy", "reading", "campus", "urban"}),
-        excluded_genres=frozenset({"scifi", "ancient", "fantasy"}),
-    ),
-    # --- Indoor + rain ---
     SliceTemplate(
         template_id="indoor_rain_cozy",
         text="细雨轻轻敲在窗棂上，室内的木质气息显得比平时更安静。",
-        place_kinds=frozenset({"home", "cafe", "bookstore", "hotel", "studio", "library", "teahouse", "concert_hall"}),
+        place_kinds=frozenset({"home", "cafe", "bookstore", "hotel", "studio", "library", "teahouse", "concert_hall", "atelier"}),
         allowed_io=frozenset({"indoor"}),
         allowed_solar=_ALL_SOLAR,
         allowed_weather=PRECIP_RAIN_CODES,
         personality_tags=frozenset({"quiet", "cozy", "courtyard", "reading", "coastal"}),
         excluded_genres=frozenset({"scifi"}),
     ),
-    # --- Indoor + night / dusk / blue_hour ---
     SliceTemplate(
         template_id="indoor_night_lamp",
         text="夜色已经完全落下来了，室内暖灯把桌角照得柔和，四周一片安宁。",
-        place_kinds=frozenset({"home", "studio", "hotel", "library", "dorm", "tower", "concert_hall"}),
+        place_kinds=frozenset({"home", "studio", "hotel", "library", "dorm", "tower", "concert_hall", "cafe", "bookstore", "airport", "teahouse"}),
         allowed_io=frozenset({"indoor"}),
         allowed_solar=_EVENING_SOLAR,
         allowed_weather=frozenset(),
-        personality_tags=frozenset({"quiet", "cozy", "study", "fantasy", "modern"}),
+        personality_tags=frozenset({"quiet", "cozy", "study", "urban", "modern"}),
         excluded_genres=frozenset({"scifi"}),
     ),
     SliceTemplate(
-        template_id="indoor_night_cafe",
-        text="窗外街灯一盏盏亮起来，琥珀色吊灯把室内映得温润安静。",
-        place_kinds=frozenset({"cafe", "bookstore", "airport", "hotel", "teahouse"}),
-        allowed_io=frozenset({"indoor"}),
-        allowed_solar=_EVENING_SOLAR,
-        allowed_weather=frozenset(),
-        personality_tags=frozenset({"quiet", "cozy", "urban", "campus"}),
-        excluded_genres=_NON_MODERN_GENRES,
-    ),
-    # --- Indoor + daytime (non-outdoor-sunshine wording!) ---
-    SliceTemplate(
         template_id="indoor_day_quiet",
         text="透过高窗落进屋里的天光很淡，四周摆设井然安静，时间仿佛放慢了几拍。",
-        place_kinds=frozenset({"home", "studio", "cafe", "bookstore", "hotel", "airport", "library", "teahouse", "concert_hall"}),
+        place_kinds=frozenset({"home", "studio", "cafe", "bookstore", "hotel", "airport", "library", "teahouse", "concert_hall", "atelier"}),
         allowed_io=frozenset({"indoor"}),
         allowed_solar=_DAY_SOLAR,
         allowed_weather=frozenset(),
         personality_tags=frozenset({"quiet", "cozy", "modern", "courtyard", "campus"}),
         excluded_genres=frozenset({"scifi"}),
     ),
-    # --- Era-authentic sci-fi / fantasy / historical indoor slices ---
+    # --- Era-authentic indoor slices (sci-fi / fantasy / historical) ---
     SliceTemplate(
         template_id="indoor_scifi_calm",
         text="舷窗外掠过遥远地平线的微光，舱室内仪器低声运转，指示灯柔和闪烁。",
@@ -158,7 +127,7 @@ SLICE_CATALOG: tuple[SliceTemplate, ...] = (
         personality_tags=frozenset({"courtyard", "quiet", "reading"}),
         preferred_genres=frozenset({"ancient", "historical"}),
     ),
-    # --- Outdoor + daytime sunshine ONLY (strictly gated!) ---
+    # --- Outdoor strictly physically gated slices ---
     SliceTemplate(
         template_id="outdoor_day_sunshine_park",
         text="清朗阳光斜穿过林荫枝叶，在石板步道上晃出细碎的亮斑，风里带着草木气息。",
@@ -170,29 +139,16 @@ SLICE_CATALOG: tuple[SliceTemplate, ...] = (
         is_outdoor_sunshine=True,
         excluded_genres=frozenset({"scifi"}),
     ),
-    # --- Outdoor + snow ---
     SliceTemplate(
-        template_id="outdoor_snow_walk",
-        text="微风卷起几片细雪，衣领沾了一点雪沫，远处的城市声响在雪色里变得很轻。",
-        place_kinds=frozenset({"park", "landmark", "station", "coastal", "campus"}),
+        template_id="outdoor_precip_walk",
+        text="微风带着湿润气息掠过路面，沿途光影在雨雪薄雾里柔和地散开。",
+        place_kinds=frozenset({"park", "landmark", "station", "coastal", "campus", "courtyard"}),
         allowed_io=frozenset({"outdoor"}),
         allowed_solar=_ALL_SOLAR,
-        allowed_weather=PRECIP_SNOW_CODES,
-        personality_tags=frozenset({"winter", "quiet", "urban", "cozy"}),
+        allowed_weather=PRECIP_SNOW_CODES | PRECIP_RAIN_CODES,
+        personality_tags=frozenset({"winter", "quiet", "urban", "cozy", "forest", "lakeside", "courtyard"}),
         excluded_genres=frozenset({"scifi"}),
     ),
-    # --- Outdoor + rain ---
-    SliceTemplate(
-        template_id="outdoor_rain_walk",
-        text="细密雨点落在湿润的石板路上，倒映出沿途柔和的微光与雾气。",
-        place_kinds=frozenset({"park", "landmark", "station", "courtyard", "campus"}),
-        allowed_io=frozenset({"outdoor"}),
-        allowed_solar=_ALL_SOLAR,
-        allowed_weather=PRECIP_RAIN_CODES,
-        personality_tags=frozenset({"quiet", "cozy", "forest", "lakeside", "courtyard"}),
-        excluded_genres=frozenset({"scifi"}),
-    ),
-    # --- Outdoor + dusk / blue_hour / night ---
     SliceTemplate(
         template_id="outdoor_evening_glow",
         text="暮色缓缓铺开，晚风清冽，沿路走过时四周安静得能听见清晰的脚步声。",
@@ -201,17 +157,6 @@ SLICE_CATALOG: tuple[SliceTemplate, ...] = (
         allowed_solar=_EVENING_SOLAR,
         allowed_weather=frozenset(),
         personality_tags=frozenset({"quiet", "urban", "coastal", "lakeside", "fantasy"}),
-    ),
-    # --- Airport specific ---
-    SliceTemplate(
-        template_id="airport_glass_lounge",
-        text="大片玻璃幕墙外能看见停机坪上的翼尖灯闪烁，广播声远远飘过候机廊桥。",
-        place_kinds=frozenset({"airport"}),
-        allowed_io=frozenset({"indoor", "outdoor"}),
-        allowed_solar=_ALL_SOLAR,
-        allowed_weather=frozenset(),
-        personality_tags=frozenset({"travel", "urban", "coastal", "modern"}),
-        excluded_genres=frozenset({"ancient", "historical", "fantasy"}),
     ),
 )
 

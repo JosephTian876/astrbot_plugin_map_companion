@@ -14,6 +14,7 @@ from dataclasses import replace
 from typing import Any
 
 from .. import diagnostics
+from ..public_scope import public_world
 from ..config_defaults import DEFAULT_UI_THEME
 from ..coord_transform import haversine_km
 from ..fog_of_war import normalize_world_familiarity, resolve_discovered_place_ids
@@ -474,13 +475,21 @@ class WorldLifecycleService(WorldEditingMixin):
         )
         return presence if preview else self.storage.activate_presence(presence)
 
-    def list_worlds(self, *, role_id: str | None = None) -> dict[str, Any]:
+    def list_worlds(self, *, role_id: str | None = None, scope: str = "private") -> dict[str, Any]:
+        if str(scope or "private").strip().lower() == "group":
+            _, active_world, _, _ = self.resolve_active_context(role_id=role_id, auto_advance_commute=False)
+            return {
+                "worlds": [public_world(active_world.to_dict())],
+                "presets": self.worldpack_mgr.list_presets(),
+            }
         return {
             "worlds": [w.to_dict() for w in self.storage.list_worlds(role_id or self._scoped_role_id() or self._primary_role_id())],
             "presets": self.worldpack_mgr.list_presets(),
         }
 
     async def switch_world(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if self._normalize_scope(payload) != "private":
+            raise PermissionError("群聊模式下禁止切换世界。")
         role_id = str(payload.get("role_id") or self.config.get("default_role_id") or DEFAULT_ROLE_ID)
         world_id = str(payload.get("world_id") or "").strip()
         preset_id = str(payload.get("preset_id") or payload.get("template_id") or "").strip()
@@ -524,6 +533,8 @@ class WorldLifecycleService(WorldEditingMixin):
         return {"world": world.to_dict(), "rollback_snapshot_id": rollback_id, "bootstrap": boot}
 
     def create_world(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if self._normalize_scope(payload) != "private":
+            raise PermissionError("群聊模式下禁止创建新世界。")
         profile = self._connected_role_profile()
         role_id = str(payload.get("role_id") or self.config.get("default_role_id") or profile["role_id"] or DEFAULT_ROLE_ID)
         role_name = str(payload.get("role_name") or profile["role_name"] or self.config.get("default_role_name") or DEFAULT_ROLE_NAME)
@@ -582,6 +593,8 @@ class WorldLifecycleService(WorldEditingMixin):
         return {"world": world.to_dict()}
 
     async def build_world_from_prompt(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if self._normalize_scope(payload) != "private":
+            raise PermissionError("群聊模式下禁止生成新世界。")
         prompt = str(payload.get("prompt") or "").strip()
         if not prompt:
             raise ValueError("prompt is required")
@@ -671,6 +684,8 @@ class WorldLifecycleService(WorldEditingMixin):
 
     async def apply_world_template(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Safe WorldPack v2 template apply with automatic pre-apply rollback snapshot & 3 modes."""
+        if self._normalize_scope(payload) != "private":
+            raise PermissionError("群聊模式下禁止套用世界模板。")
         return await apply_world_template_safe(self, payload)
 
     async def generate_world_from_persona(

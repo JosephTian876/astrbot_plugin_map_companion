@@ -410,6 +410,7 @@ class MapCompanionService(
         self._active_cobuild_sessions: dict[tuple[str, str, str], float] = {}
         self._cottage_style_sync_fn: Callable[..., Any] | None = None
         self._room_sync_fn: Callable[..., Any] | None = None
+        self._room_sync_status_fn: Callable[..., dict[str, Any]] | None = None
         self._mobile_event_pusher: Callable[..., Any] | None = None
         self._routine_semantics = None
         self._routine_prototype_router: Any | None = None
@@ -508,6 +509,7 @@ class MapCompanionService(
         llm_tool_sync_fn: Any = _UNSET,
         cottage_style_sync_fn: Any = _UNSET,
         room_sync_fn: Any = _UNSET,
+        room_sync_status_fn: Any = _UNSET,
         autonomous_photo_moment_fn: Any = _UNSET,
         mobile_event_pusher: Any = _UNSET,
         prototype_router: Any = _UNSET,
@@ -584,6 +586,8 @@ class MapCompanionService(
             self._cottage_style_sync_fn = cottage_style_sync_fn
         if room_sync_fn is not _UNSET:
             self._room_sync_fn = room_sync_fn
+        if room_sync_status_fn is not _UNSET:
+            self._room_sync_status_fn = room_sync_status_fn
         if autonomous_photo_moment_fn is not _UNSET:
             self._autonomous_photo_moment_fn = autonomous_photo_moment_fn
         if mobile_event_pusher is not _UNSET:
@@ -722,15 +726,73 @@ class MapCompanionService(
     _sanitize_presence_for_group = staticmethod(public_presence)
     _sanitize_snapshot_for_group = staticmethod(public_snapshot)
 
-    @staticmethod
+    def _event_presence_is_wishlist(self, data: Mapping[str, Any]) -> bool:
+        if data.get("_is_wishlist_place"):
+            return True
+        pres = data.get("presence") if isinstance(data.get("presence"), Mapping) else None
+        snap = data.get("scene_snapshot") if isinstance(data.get("scene_snapshot"), Mapping) else None
+        pin = data.get("pin") if isinstance(data.get("pin"), Mapping) else None
+        mem = data.get("memory") if isinstance(data.get("memory"), Mapping) else None
+        if pres is not None and pres.get("_is_wishlist_place"):
+            return True
+        if snap is not None and str(snap.get("place_kind") or "").strip().lower() == "wishlist":
+            return True
+        wid = str(
+            (pres.get("world_id") if pres else "")
+            or (snap.get("world_id") if snap else "")
+            or (pin.get("world_id") if pin else "")
+            or (mem.get("world_id") if mem else "")
+            or data.get("world_id")
+            or ""
+        ).strip()
+        if not wid:
+            return False
+        candidate_pids: list[str] = []
+        if pres is not None:
+            candidate_pids.append(str(pres.get("current_place_id") or "").strip())
+            tr = pres.get("transit") if isinstance(pres.get("transit"), Mapping) else None
+            if tr is not None:
+                candidate_pids.append(str(tr.get("from_place_id") or "").strip())
+                candidate_pids.append(str(tr.get("to_place_id") or "").strip())
+        tp = data.get("transit_progress") if isinstance(data.get("transit_progress"), Mapping) else None
+        if tp is not None:
+            candidate_pids.append(str(tp.get("from_place_id") or "").strip())
+            candidate_pids.append(str(tp.get("to_place_id") or "").strip())
+        if snap is not None:
+            candidate_pids.append(str(snap.get("place_id") or "").strip())
+            str_tr = snap.get("transit") if isinstance(snap.get("transit"), Mapping) else None
+            if str_tr is not None:
+                candidate_pids.append(str(str_tr.get("from_place_id") or "").strip())
+                candidate_pids.append(str(str_tr.get("to_place_id") or "").strip())
+        if pin is not None:
+            candidate_pids.append(str(pin.get("place_id") or "").strip())
+        if mem is not None:
+            candidate_pids.append(str(mem.get("place_id") or "").strip())
+        if data.get("place_id"):
+            candidate_pids.append(str(data.get("place_id") or "").strip())
+        # Pure-memory O(1) lookup against MapStorage's wishlist index (0 SQLite I/O on the event loop).
+        lookup = getattr(self.storage, "is_wishlist_place_cached", None)
+        if callable(lookup):
+            for pid in dict.fromkeys(p for p in candidate_pids if p):
+                if lookup(wid, pid):
+                    return True
+        return False
+
     def sanitize_event_for_scope(
-        event_type: str, data: Mapping[str, Any], *, scope_kind: str = "private",
+        self, event_type: str, data: Mapping[str, Any], *, scope_kind: str = "private",
     ) -> dict[str, Any] | None:
         if not isinstance(data, Mapping):
             return None
         if str(scope_kind).strip().lower() == "private":
-            return {k: v for k, v in data.items() if k not in ("_record_owner", "_window_scope", "scope_user_id")}
-        return public_event(event_type, data)
+            return {
+                k: v
+                for k, v in data.items()
+                if k not in ("_record_owner", "_window_scope", "_is_wishlist_place", "scope_user_id")
+            }
+        ev_data = data
+        if "_is_wishlist_place" not in data and self._event_presence_is_wishlist(data):
+            ev_data = {**data, "_is_wishlist_place": True}
+        return public_event(event_type, ev_data)
 
     def event_filter(
         self, *, role_id: str | None = None, world_id: str | None = None,
@@ -859,6 +921,7 @@ class MapCompanionService(
                     "revision": data.get("revision") or self.current_state_revision(),
                     "action": data.get("action") or row.get("status") or event_type,
                 }
+        data = {**data, "_is_wishlist_place": bool(self._event_presence_is_wishlist(data))}
         return self._tag_event_scope({
             **data, "event_id": data.get("event_id") or uuid4().hex, "event_kind": event_type,
         })
@@ -891,7 +954,10 @@ class MapCompanionService(
         if not callable(pusher):
             return
         try:
-            pusher(event_type, {k: v for k, v in data.items() if k not in ("_record_owner", "_window_scope")})
+            pusher(
+                event_type,
+                {k: v for k, v in data.items() if k not in ("_record_owner", "_window_scope", "_is_wishlist_place")},
+            )
         except Exception as exc:
             diagnostics.logger.debug("Mobile WS event forward '%s' skipped: %s", event_type, type(exc).__name__)
 

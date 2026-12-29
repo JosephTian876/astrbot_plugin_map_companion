@@ -372,6 +372,24 @@
         "search_aliases": ["我的时区", "本地时区", "用户时区", "时区设置"],
         "hint": "例如 Asia/Shanghai、Europe/Zurich、America/New_York。"
       },
+      "weather_sync_mode": {
+        "description": "陪伴天气同步策略",
+        "type": "string",
+        "default": "auto_match",
+        "options": [
+          "auto_match",
+          "follow_companion",
+          "open_meteo_only"
+        ],
+        "labels": [
+          "智能同城同步（默认 · 同城或 25km 内自动与陪伴小屋天气一致，跨城用实时气象）",
+          "始终跟随陪伴小屋天气（无论地图停在哪座城市，都直接显示陪伴主插件实况天气）",
+          "仅用地图独立实时天气（不读取陪伴小屋天气，直接按地图坐标获取 Open-Meteo 实时天气）"
+        ],
+        "config_view": "陪伴地图",
+        "search_aliases": ["天气同步", "陪伴天气", "天气来源", "天气不更新", "同步小屋天气", "实况天气"],
+        "hint": "解决地图与陪伴小屋天气不一致或默认城市无法同频的问题；也可直接在地图设置面板顶部的「天气同步」卡片里一键切换与测试。"
+      },
       "proxy_url": {
         "description": "系统代理地址（HTTP / SOCKS5，海外地图与天气加速）",
         "type": "string",

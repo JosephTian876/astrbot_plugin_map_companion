@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .. import diagnostics
+from ..public_scope import public_snapshot
 from ..fog_of_war import record_visit, resolve_discovered_place_ids
 from ..living_moments import (
     apply_step_sync_to_ledger,
@@ -85,17 +86,32 @@ class LivingExperienceMixin(MapServiceBase):
                         self.storage.upsert_place(replace(place, timezone=fixed_ptz))
                         repaired_places += 1
 
-        if removed_orphans or repaired_worlds or repaired_places:
+        reconciled_aliases: dict[str, int] = {}
+        try:
+            aliases_map = self._role_aliases()
+            reconcile_fn = getattr(self.storage, "reconcile_aliased_role_footprints", None)
+            if callable(reconcile_fn) and isinstance(aliases_map, Mapping):
+                for alias_rid, canon_rid in aliases_map.items():
+                    if alias_rid and canon_rid and alias_rid != canon_rid:
+                        migrated = reconcile_fn(str(alias_rid), str(canon_rid))
+                        if migrated.get("total", 0) > 0:
+                            reconciled_aliases[f"{alias_rid}->{canon_rid}"] = int(migrated["total"])
+        except Exception as exc:
+            diagnostics.logger.debug("Aliased role footprint reconcile skipped: %s", type(exc).__name__)
+
+        if removed_orphans or repaired_worlds or repaired_places or reconciled_aliases:
             diagnostics.logger.info(
-                "Map data hygiene complete (orphans=%d worlds_tz=%d places_tz=%d)",
+                "Map data hygiene complete (orphans=%d worlds_tz=%d places_tz=%d aliased_rows=%d)",
                 len(removed_orphans),
                 len(repaired_worlds),
                 repaired_places,
+                sum(reconciled_aliases.values()),
             )
         return {
             "removed_orphan_presences": removed_orphans,
             "repaired_world_timezones": repaired_worlds,
             "repaired_place_timezones": repaired_places,
+            "reconciled_aliased_footprints": reconciled_aliases,
         }
 
     # ------------------------------------------------- Laya Control Center Cross-Plugin Hook
@@ -355,21 +371,30 @@ class LivingExperienceMixin(MapServiceBase):
                     bot_profile = str(ext.get("bot_profile") or "").strip()
             except Exception as exc:
                 diagnostics.logger.debug("Story grounding bridge read skipped: %s", type(exc).__name__)
-        weather_obj = None
-        if place is not None:
+        def _resolve_story_weather_and_tz() -> tuple[Any, str]:
+            default_tz = str((world.default_city or {}).get("timezone") or "Asia/Shanghai")
+            if place is None:
+                return None, default_tz
+            eff_tz = self._resolve_role_display_timezone(place, snapshot=ground["comp_snap"])
             try:
-                eff_tz = self._resolve_role_display_timezone(place, snapshot=ground["comp_snap"])
-                weather_obj = await asyncio.to_thread(
-                    self.weather_service.get_weather_sync,
+                w_obj = self._resolve_host_weather_if_fresh(
+                    world=world,
+                    place=place,
+                    eff_tz=eff_tz,
+                    companion_snapshot=ground["comp_snap"],
+                ) or self.weather_service.get_weather_sync(
                     lat=place.lat,
                     lng=place.lng,
                     tz_name=eff_tz,
                     city=place.city or place.name,
                     world_mode=world.mode,
-                    cache_key=f"{world.role_id}:{world.world_id}:{place.place_id}:{eff_tz}",
+                    cache_key=self._weather_cache_key(world, place, eff_tz),
                 )
             except Exception:
-                weather_obj = None
+                w_obj = None
+            return w_obj, eff_tz
+
+        weather_obj, eff_arc_tz = await asyncio.to_thread(_resolve_story_weather_and_tz)
         llm_arc = await generate_llm_story_arc(
             llm_fn,
             world=world,
@@ -384,6 +409,7 @@ class LivingExperienceMixin(MapServiceBase):
             role_mood=ground["role_mood"],
             previous_title=previous_title,
             now_utc=now_utc,
+            tz_name=eff_arc_tz,
         )
         if llm_arc is None:
             return None
@@ -425,6 +451,33 @@ class LivingExperienceMixin(MapServiceBase):
         except RuntimeError:
             inflight.discard(dedup_key)
 
+    def _load_story_arc_setting_sync(
+        self, role_id: str, world_id: str, *, require_grounded_legacy: bool = False
+    ) -> tuple[str, str, Any, bool]:
+        """Load active story arc setting with transparent :standalone: orphan adoption."""
+        key = self._story_arc_setting_key(role_id, world_id)
+        standalone_key = f"story_arc_v2:standalone:{role_id}:{world_id}"
+        raw = self.storage.get_setting(key)
+        adopted_standalone = False
+        if not isinstance(raw, Mapping) and key != standalone_key:
+            orphan = self.storage.get_setting(standalone_key)
+            if isinstance(orphan, Mapping) and orphan.get("world_id") == world_id:
+                raw = orphan
+                adopted_standalone = True
+        if not isinstance(raw, Mapping):
+            raw = self.storage.get_setting(self._legacy_story_arc_setting_key(role_id, world_id))
+            if require_grounded_legacy and isinstance(raw, Mapping) and raw.get("grounding_source") != "llm_persona_memory":
+                raw = None
+        return key, standalone_key, raw, adopted_standalone
+
+    def _retire_standalone_story_arc_sync(self, key: str, standalone_key: str) -> None:
+        if key != standalone_key and self.storage.get_setting(standalone_key) is not None:
+            del_fn = getattr(self.storage, "delete_setting", None)
+            if callable(del_fn):
+                del_fn(standalone_key)
+            else:
+                self.storage.save_setting(standalone_key, None)
+
     def _ensure_story_arc_sync(
         self,
         world: World,
@@ -435,14 +488,16 @@ class LivingExperienceMixin(MapServiceBase):
         schedule_llm_upgrade: bool = True,
     ) -> tuple[dict[str, Any], bool]:
         pl = places if places is not None else self.storage.list_places(world.world_id)
-        key = self._story_arc_setting_key(world.role_id, world.world_id)
-        raw = self.storage.get_setting(key)
-        if not isinstance(raw, Mapping):
-            raw = self.storage.get_setting(self._legacy_story_arc_setting_key(world.role_id, world.world_id))
-            # Upgrade legacy ungrounded v1 arcs cleanly when places had duplicate POIs
-            if isinstance(raw, Mapping) and raw.get("grounding_source") != "llm_persona_memory":
-                raw = None
+        key, standalone_key, raw, adopted_standalone = self._load_story_arc_setting_sync(
+            world.role_id, world.world_id, require_grounded_legacy=True
+        )
         ground = self._collect_story_grounding_sync(world)
+        ref_place = place or (pl[0] if pl else None)
+        eff_tz = (
+            self._resolve_role_display_timezone(ref_place, snapshot=ground["comp_snap"])
+            if ref_place is not None
+            else str((world.default_city or {}).get("timezone") or "Asia/Shanghai")
+        )
         arc, changed = sync_story_arc_for_time(
             raw,
             world=world,
@@ -450,9 +505,12 @@ class LivingExperienceMixin(MapServiceBase):
             now_utc=now_utc,
             persona_text=ground["persona_text"],
             schedule_titles=ground["schedule_titles"],
+            tz_name=eff_tz,
         )
-        if changed or not isinstance(raw, Mapping):
+        if changed or adopted_standalone or not isinstance(raw, Mapping):
             self.storage.save_setting(key, arc)
+        # Cleanly retire any lingering :standalone: orphan key once owner-scoped key is active
+        self._retire_standalone_story_arc_sync(key, standalone_key)
         if schedule_llm_upgrade and arc.get("grounding_source") != "llm_persona_memory":
             self._schedule_llm_story_arc_upgrade(world, pl, place, str(arc.get("arc_id") or ""))
         return arc, changed
@@ -487,11 +545,10 @@ class LivingExperienceMixin(MapServiceBase):
                 role_id=role_id, world_id=world_id, auto_advance_commute=False
             )
             places = self.storage.list_places(world.world_id)
-            key = self._story_arc_setting_key(rid, world.world_id)
-            prev = self.storage.get_setting(key) or self.storage.get_setting(self._legacy_story_arc_setting_key(rid, world.world_id))
-            return rid, world, pres, place, places, key, prev
+            key, standalone_key, prev, _ = self._load_story_arc_setting_sync(rid, world.world_id)
+            return rid, world, pres, place, places, key, standalone_key, prev
 
-        rid, world, pres, place, places, key, prev = await asyncio.to_thread(_load_ctx)
+        rid, world, pres, place, places, key, standalone_key, prev = await asyncio.to_thread(_load_ctx)
         prev_chapters = prev.get("chapters") if isinstance(prev, Mapping) else None
         cur_idx = int((prev or {}).get("current_chapter_index") or 0) if isinstance(prev, Mapping) else 0
         rotating_to_new = bool(
@@ -513,6 +570,11 @@ class LivingExperienceMixin(MapServiceBase):
         if nxt is None:
             def _adv_fallback():
                 ground = self._collect_story_grounding_sync(world)
+                eff_tz = (
+                    self._resolve_role_display_timezone(place, snapshot=ground["comp_snap"])
+                    if place is not None
+                    else str((world.default_city or {}).get("timezone") or "Asia/Shanghai")
+                )
                 out = advance_story_arc_chapter(
                     prev,
                     world=world,
@@ -520,11 +582,15 @@ class LivingExperienceMixin(MapServiceBase):
                     start_new=start_new,
                     persona_text=ground["persona_text"],
                     schedule_titles=ground["schedule_titles"],
+                    tz_name=eff_tz,
                 )
                 self.storage.save_setting(key, out)
+                self._retire_standalone_story_arc_sync(key, standalone_key)
                 return out
 
             nxt = await asyncio.to_thread(_adv_fallback)
+        else:
+            await asyncio.to_thread(self._retire_standalone_story_arc_sync, key, standalone_key)
 
         is_night = await asyncio.to_thread(self._is_story_arc_night_or_sleep, role_id=rid, place=place)
         summary = serialize_story_arc_summary(nxt, is_night_or_sleep=is_night)
@@ -796,6 +862,9 @@ class LivingExperienceMixin(MapServiceBase):
 
         def _load_ctx():
             r_id, w, pres, pl = self.resolve_active_context(role_id=role_id, world_id=world_id)
+            if is_group:
+                pres, pl, _ = self._sanitize_group_context(w, pres, pl)
+                return r_id, w, pres, pl, {}
             return r_id, w, pres, pl, self._get_companion_snapshot_safe(role_id=r_id)
 
         rid, world, presence, place, comp_snap = await asyncio.to_thread(_load_ctx)
@@ -809,9 +878,14 @@ class LivingExperienceMixin(MapServiceBase):
         )
 
         def _assemble():
+            snap_dict = public_snapshot(snap.to_dict()) if is_group else snap.to_dict()
             places = self.storage.list_places(world.world_id)
             arc_summary = serialize_story_arc_summary(None)
-            contextual_line = snap.status_line or snap.activity or ""
+            contextual_line = (
+                str(snap_dict.get("status_line") or snap_dict.get("activity") or "")
+                if is_group
+                else (snap.status_line or snap.activity or "")
+            )
             if not is_group:
                 arc_state, _ = self._ensure_story_arc_sync(world, places, place=place)
                 is_night_story = self._is_story_arc_night_or_sleep(role_id=rid, place=place, comp_snap=comp_snap)
@@ -826,6 +900,7 @@ class LivingExperienceMixin(MapServiceBase):
                     schedule_title=sched_title,
                     recent_slices=recent_slices,
                     is_night_or_sleep=is_night_story,
+                    places_by_id={p.place_id: p for p in places},
                 )
                 if arc_line and (not contextual_line or contextual_line in recent_slices):
                     contextual_line = arc_line
@@ -852,25 +927,33 @@ class LivingExperienceMixin(MapServiceBase):
             return {
                 "scope": eff_scope,
                 "role_id": rid,
-                "role_name": snap.role_name,
+                "role_name": str(snap_dict.get("role_name") or snap.role_name),
                 "world_id": world.world_id,
                 "world_name": world.name,
-                "place_id": snap.place_id,
-                "place_name": snap.place_name,
-                "city": snap.city,
-                "room_id": snap.room_id,
-                "room_name": snap.room_name,
-                "indoor_or_outdoor": snap.indoor_or_outdoor,
-                "solar_phase": snap.solar_phase,
-                "local_time_label": snap.local_time_label,
-                "timezone": snap.timezone,
-                "weather": dict(snap.weather) if isinstance(snap.weather, Mapping) else {},
-                "mood": snap.mood,
-                "mood_label": snap.mood_label,
+                "place_id": str(snap_dict.get("place_id") or "") if is_group else snap.place_id,
+                "place_name": str(snap_dict.get("place_name") or "") if is_group else snap.place_name,
+                "city": str(snap_dict.get("city") or "") if is_group else snap.city,
+                "room_id": None if is_group else snap.room_id,
+                "room_name": "" if is_group else snap.room_name,
+                "indoor_or_outdoor": str(snap_dict.get("indoor_or_outdoor") or snap.indoor_or_outdoor),
+                "solar_phase": str(snap_dict.get("solar_phase") or snap.solar_phase),
+                "local_time_label": str(snap_dict.get("local_time_label") or snap.local_time_label),
+                "timezone": str(snap_dict.get("timezone") or snap.timezone),
+                "weather": (
+                    dict(snap_dict.get("weather") or {})
+                    if is_group
+                    else (dict(snap.weather) if isinstance(snap.weather, Mapping) else {})
+                ),
+                "mood": "" if is_group else snap.mood,
+                "mood_label": "" if is_group else snap.mood_label,
                 "co_present": False if is_group else bool(snap.co_present),
                 "contextual_line": contextual_line,
                 "porch_light_on": bool(resonance.get("porch_light_on")),
-                "ambient_soundscape": self.get_ambient_soundscape(role_id=rid, world_id=world.world_id),
+                "ambient_soundscape": (
+                    {"playing": False, "track": "mute", "track_label": "静音", "updated_at": ""}
+                    if is_group
+                    else self.get_ambient_soundscape(role_id=rid, world_id=world.world_id)
+                ),
                 "avatar": av,
                 "scene_art": scene_art,
                 "auto_art_status": auto_art,
@@ -996,13 +1079,15 @@ class LivingExperienceMixin(MapServiceBase):
     ) -> dict[str, Any]:
         is_group = str(scope or "private").strip().lower() == "group"
         rid, world, _, _ = self.resolve_active_context(role_id=role_id, world_id=world_id, auto_advance_commute=False)
-        places = self.storage.list_places(world.world_id)
+        places = self._visible_places(world.world_id, is_group=is_group)
         places_by_id = {p.place_id: p for p in places}
+        allowed_place_ids = set(places_by_id) if is_group else None
         photo_pins = [
             p.to_dict()
             for p in self._filter_real_photo_pins(
                 self.storage.list_photo_pins(world.world_id, role_id=rid, include_private=not is_group, limit=120)
             )
+            if allowed_place_ids is None or p.place_id in allowed_place_ids
         ]
         album_entries: list[dict[str, Any]] = []
         if not is_group:
