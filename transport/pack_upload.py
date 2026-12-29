@@ -61,7 +61,21 @@ async def spool_pack(parts: AsyncIterator[Part], fields: tuple[str, ...], limit:
 
     try:
         async for name, filename, read in parts:
-            if not name or len(name) > 128 or name in upload.fields:
+            if not name or len(name) > 128:
+                raise ValueError("拓展包表单字段缺失、重复或过长")
+            if name in upload.fields:
+                if name in ("scope", "scope_kind") and filename is None:
+                    buf = bytearray()
+                    while chunk := await read(CHUNK_BYTES):
+                        remaining -= len(chunk)
+                        if remaining < 0:
+                            raise ValueError("拓展包表单文字超过 64 KiB 上限")
+                        buf.extend(chunk)
+                    prev_val = str(upload.fields.get(name) or "").strip().lower()
+                    new_val = buf.decode().strip().lower()
+                    if (prev_val and prev_val != "private") or (new_val and new_val != "private"):
+                        upload.fields[name] = "group"
+                        raise PermissionError("群聊模式下禁止导入拓展包。")
                 raise ValueError("拓展包表单字段缺失、重复或过长")
             if name not in fields:
                 if filename is not None or len(upload.fields) >= 16:
@@ -108,12 +122,59 @@ def _items(mapping: Any):
         for key, values in mapping.lists():
             for value in values:
                 yield key, value
+    elif callable(getattr(mapping, "multi_items", None)):
+        yield from mapping.multi_items()
     else:
-        yield from mapping.items()
+        items_fn = getattr(mapping, "items", None)
+        yielded_multi: set[str] = set()
+        if callable(items_fn):
+            for key, value in items_fn():
+                k_str = str(key)
+                multi_vals = None
+                for m_attr in ("getall", "getlist"):
+                    m_fn = getattr(mapping, m_attr, None)
+                    if callable(m_fn):
+                        try:
+                            multi_vals = m_fn(key)
+                            break
+                        except KeyError:
+                            multi_vals = []
+                            break
+                        except Exception:
+                            pass
+                if isinstance(multi_vals, (list, tuple)):
+                    if k_str not in yielded_multi:
+                        yielded_multi.add(k_str)
+                        for mv in multi_vals:
+                            yield key, mv
+                else:
+                    yield key, value
+        else:
+            for sk in ("scope", "scope_kind"):
+                for m_attr in ("getall", "getlist"):
+                    m_fn = getattr(mapping, m_attr, None)
+                    if callable(m_fn):
+                        try:
+                            vals = m_fn(sk)
+                            if isinstance(vals, (list, tuple)):
+                                for mv in vals:
+                                    yield sk, mv
+                                break
+                        except Exception:
+                            pass
+
+
+def is_upload_file(value: Any) -> bool:
+    """Detect Starlette/Quart uploaded file objects inside ``request.form()`` without stringifying them."""
+    return (
+        not isinstance(value, (str, bytes, bytearray))
+        and callable(getattr(value, "read", None))
+        and hasattr(value, "filename")
+    )
 
 
 async def dashboard_parts(request: Any) -> AsyncIterator[Part]:
-    """Retain duplicate fields and bound reads from the dashboard's file store."""
+    """Retain duplicate fields and stream uploaded files from Starlette ``form()`` or Quart ``files``."""
     for attr in ("form", "files"):
         source = getattr(request, attr, None)
         if callable(source):
@@ -121,7 +182,7 @@ async def dashboard_parts(request: Any) -> AsyncIterator[Part]:
         if inspect.isawaitable(source):
             source = await source
         for key, value in _items(source):
-            if attr == "form":
+            if attr == "form" and not is_upload_file(value):
                 if len(str(value)) > MAX_FORM_BYTES:
                     raise ValueError("拓展包表单文字超过 64 KiB 上限")
                 raw = iter((str(value).encode(),))

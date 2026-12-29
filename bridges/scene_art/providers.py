@@ -11,7 +11,6 @@ import io
 import json
 import os
 import re
-import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -121,7 +120,7 @@ class _AstrBotMultimodalDecisionAdapter:
 
 class SceneArtProvidersMixin:
     def _resolve_laya_decision_port(self) -> Any | None:
-        """Resolve optional ``LayaDecisionPort`` from ``companion_bridge``, context, or host API."""
+        """Resolve optional CEP v2 ``decision.infer`` adapter from ``companion_bridge`` (zero reflection)."""
         cb = getattr(self, "_companion_bridge", None)
         if cb is not None:
             getter = getattr(cb, "get_laya_decision_port", None)
@@ -130,52 +129,6 @@ class SceneArtProvidersMixin:
                     port = getter()
                     if port is not None:
                         return port
-                except Exception:
-                    pass
-            for attr in ("laya_decision_port", "decision_port", "decision_service"):
-                port = getattr(cb, attr, None)
-                if port is not None:
-                    return port
-        ctx = self._effective_astrbot_context()
-        if ctx is not None:
-            port = getattr(ctx, "_companion_v2_laya_decision_port", None)
-            if port is not None:
-                return port
-        api = self._host_api_fn()
-        if api is not None:
-            raw_api = getattr(api, "_api", api)
-            for candidate in (api, raw_api):
-                for attr in ("laya_decision_port", "decision_port", "decision_service"):
-                    port = getattr(candidate, attr, None)
-                    if port is not None:
-                        return port
-                controller = getattr(candidate, "controller", None)
-                if controller is not None:
-                    for attr in (
-                        "laya_decision_port",
-                        "decision_port",
-                        "decision_service",
-                        "decision",
-                        "laya_decision_resolver",
-                    ):
-                        svc = getattr(controller, attr, None)
-                        if svc is not None:
-                            return svc
-        port_mod = sys.modules.get("companion_v2.decision.port")
-        if port_mod is not None:
-            getter = getattr(port_mod, "get_registered_laya_decision_port", None)
-            if callable(getter):
-                try:
-                    port = getter(ctx) if ctx is not None else getter()
-                    if port is not None:
-                        return port
-                except TypeError:
-                    try:
-                        port = getter()
-                        if port is not None:
-                            return port
-                    except Exception:
-                        pass
                 except Exception:
                     pass
         return None

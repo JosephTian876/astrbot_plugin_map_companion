@@ -222,14 +222,21 @@ class MediaBridgeMixin:
             hhmm = time_info["local_dt"].strftime("%H:%M")
             weather_cond = ""
             try:
-                w = self.service.weather_service.get_weather_sync(
-                    lat=pin_lat if pin_lat is not None else target_place.lat,
-                    lng=pin_lng if pin_lng is not None else target_place.lng,
-                    tz_name=eff_tz,
-                    city=target_place.city,
-                    world_mode=world.mode,
-                    cache_key=f"{world.world_id}:{target_place.city or target_place.place_id}",
-                )
+                if is_en_route and pin_lat is not None and pin_lng is not None:
+                    w = self.service.weather_service.get_weather_sync(
+                        lat=pin_lat,
+                        lng=pin_lng,
+                        tz_name=eff_tz,
+                        city=target_place.city,
+                        world_mode=world.mode,
+                        cache_key=self.service._weather_cache_key(world, target_place, eff_tz),
+                    )
+                else:
+                    w = self.service._resolve_place_weather_sync(
+                        world=world,
+                        place=target_place,
+                        eff_tz=eff_tz,
+                    )
                 weather_cond = str(getattr(w, "condition", "") or "").strip()
             except Exception:
                 weather_cond = ""
@@ -513,7 +520,7 @@ class MediaBridgeMixin:
         if pro_sig is not None:
             grant = None
             if isinstance(api, ExtensionWindow):
-                grant = self._window_target(user_id=eff_uid, role_id=eff_rid)
+                grant = await asyncio.to_thread(self._window_target, user_id=eff_uid, role_id=eff_rid)
                 if not grant or "proactive.signal" not in grant.get("capabilities", ()):
                     return {"submitted": False, "fallback_pin_only": True, "reason": "capability_denied"}
                 eff_uid, eff_rid = grant["user_id"], grant["role_id"]

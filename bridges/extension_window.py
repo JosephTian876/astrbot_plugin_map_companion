@@ -37,8 +37,12 @@ _PERMISSIONS = {
     "submit_extension_image": "image.generate",
     "get_extension_image_status": "image.generate",
     "list_extension_image_routes": "image.generate",
+    "decision_infer": "decision.infer",
+    "lookup_vision_caption": "media.vision.read",
+    "publish_vision_caption": "media.vision.write",
 }
-_REQUESTED = frozenset(_PERMISSIONS.values()) | {"scene_chat.deliver", "memory.sync"}
+_OPTIONAL_CEP_V25_CAPS = frozenset({"decision.infer", "media.vision.read", "media.vision.write"})
+_REQUESTED = (frozenset(_PERMISSIONS.values()) - _OPTIONAL_CEP_V25_CAPS) | {"scene_chat.deliver", "memory.sync"}
 _REGISTRATION = frozenset(
     {
         "capabilities",
@@ -58,6 +62,200 @@ _ALIAS = {
 }
 _TARGET = ("user_id", "role_id", "account_id", "window_id", "authorization_version")
 _IDENTITY = (*_TARGET, "platform", "session_id", "owner_bot_id", "persona_id")
+_PRIVATE_SCOPES: frozenset[str] = frozenset({"private", "direct", "friend"})
+_CEP_ENVELOPE_MAPPING_KEYS: tuple[str, ...] = (
+    "window_id",
+    "account_id",
+    "authorization_version",
+    "group_id",
+    "context_key",
+    "key",
+    "role_binding",
+)
+_CEP_ENVELOPE_ATTRS: tuple[str, ...] = (*_CEP_ENVELOPE_MAPPING_KEYS, "scope", "scope_kind", "role")
+
+
+def _unwrap_cep_scope_token(val: Any) -> str:
+    """Normalize a CEP scope value (str, Enum, Mapping, or Scope object with ``.kind``).
+
+    Fail-closed whitelist: returns ``""`` when absent, ``"private"`` ONLY for whitelisted private
+    scopes, or a non-private token (``"invalid_scope"`` for unexpected truthy non-strings).
+    """
+    if val is None:
+        return ""
+    if isinstance(val, Mapping):
+        if str(val.get("group_id") or "").strip():
+            return "group"
+        seen_private = False
+        for key in ("kind", "scope_kind", "scope"):
+            tok = _unwrap_cep_scope_token(val.get(key))
+            if not tok:
+                continue
+            if tok != "private":
+                return tok
+            seen_private = True
+        return "private" if seen_private else ""
+    if isinstance(val, str):
+        text = val.strip().lower()
+        if not text:
+            return ""
+        return "private" if text in _PRIVATE_SCOPES else text
+    enum_val = getattr(val, "value", None)
+    if isinstance(enum_val, str):
+        text = enum_val.strip().lower()
+        if not text:
+            return ""
+        return "private" if text in _PRIVATE_SCOPES else text
+    if str(getattr(val, "group_id", None) or "").strip():
+        return "group"
+    kind_attr = getattr(val, "kind", None)
+    if kind_attr is not None and kind_attr is not val:
+        return _unwrap_cep_scope_token(kind_attr)
+    if hasattr(val, "native_scope_id") or hasattr(val, "account_id"):
+        return ""
+    return "invalid_scope" if bool(val) else ""
+
+
+def inspect_cep_request_scope(
+    request: Any = None,
+    *,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Single source of truth for CEP v1/v2 scope classification and envelope detection.
+
+    Whitelist-only: ONLY ``{"", "private", "direct", "friend"}`` (case-insensitive) count as private.
+    Handles flat dicts, nested ``payload``/``context`` mappings, ``kwargs["context"]``, and attribute objects uniformly.
+    """
+    raw = request if isinstance(request, Mapping) else {}
+    nested = raw.get("payload") if isinstance(raw.get("payload"), Mapping) else {}
+    ext = extra if isinstance(extra, Mapping) else {}
+    ext_payload = ext.get("payload") if isinstance(ext.get("payload"), Mapping) else {}
+
+    ctx_raw = raw.get("context") if "context" in raw else (None if isinstance(request, Mapping) else request)
+    nested_ctx_raw = nested.get("context") if "context" in nested else None
+    ext_ctx_raw = ext.get("context") if "context" in ext else None
+    ext_payload_ctx_raw = ext_payload.get("context") if "context" in ext_payload else None
+
+    ctx_candidates = (ctx_raw, nested_ctx_raw, ext_ctx_raw, ext_payload_ctx_raw)
+    ctx_maps: list[Mapping[str, Any]] = [c for c in ctx_candidates if isinstance(c, Mapping)]
+    mapping_sources: list[Mapping[str, Any]] = [
+        m for m in (ext, ext_payload, raw, nested, *ctx_maps) if isinstance(m, Mapping)
+    ]
+    obj_sources: list[Any] = [
+        o for o in ctx_candidates if o is not None and not isinstance(o, Mapping)
+    ]
+
+    is_non_private = False
+    for m in mapping_sources:
+        for key in ("scope", "scope_kind"):
+            tok = _unwrap_cep_scope_token(m.get(key))
+            if tok and tok != "private":
+                is_non_private = True
+                break
+        if is_non_private:
+            break
+    if not is_non_private:
+        for o in obj_sources:
+            for cand in (getattr(o, "scope", None), getattr(o, "scope_kind", None)):
+                tok = _unwrap_cep_scope_token(cand)
+                if tok and tok != "private":
+                    is_non_private = True
+                    break
+            if is_non_private:
+                break
+    if not is_non_private:
+        ctx_keys: list[Any] = [m.get("context_key") for m in mapping_sources] + [
+            getattr(o, "context_key", None) for o in obj_sources
+        ]
+        for ck_raw in ctx_keys:
+            ck = str(ck_raw or "").strip().lower()
+            if ck and not ck.startswith(("private:", "direct:", "friend:")):
+                is_non_private = True
+                break
+    if not is_non_private:
+        group_ids: list[Any] = []
+        for m in mapping_sources:
+            group_ids.append(m.get("group_id"))
+            sc = m.get("scope")
+            if isinstance(sc, Mapping):
+                group_ids.append(sc.get("group_id"))
+            elif sc is not None and not isinstance(sc, str):
+                group_ids.append(getattr(sc, "group_id", None))
+        for o in obj_sources:
+            group_ids.append(getattr(o, "group_id", None))
+            sc = getattr(o, "scope", None)
+            if isinstance(sc, Mapping):
+                group_ids.append(sc.get("group_id"))
+            elif sc is not None and not isinstance(sc, str):
+                group_ids.append(getattr(sc, "group_id", None))
+        if any(str(gid or "").strip() for gid in group_ids):
+            is_non_private = True
+
+    def _has_ctx(container: Mapping[str, Any]) -> bool:
+        if "context" not in container:
+            return False
+        val = container.get("context")
+        if val is None:
+            return False
+        return bool(val) if isinstance(val, Mapping) else True
+
+    has_non_empty_context = any(_has_ctx(c) for c in (raw, nested, ext, ext_payload))
+    has_explicit_envelope = bool(
+        has_non_empty_context
+        or any(m.get(k) for m in mapping_sources for k in _CEP_ENVELOPE_MAPPING_KEYS)
+        or any(getattr(o, attr, None) is not None for o in obj_sources for attr in _CEP_ENVELOPE_ATTRS)
+    )
+
+    role_id = ""
+    for m in mapping_sources:
+        cand = str(m.get("role_id") or "").strip()
+        if cand:
+            role_id = cand
+            break
+    if not role_id:
+        for m in ctx_maps:
+            rb = m.get("role_binding") if isinstance(m.get("role_binding"), Mapping) else {}
+            role_ref = rb.get("role") if isinstance(rb.get("role"), Mapping) else {}
+            cand = str(role_ref.get("subject_id") or role_ref.get("role_id") or role_ref.get("id") or "").strip()
+            if cand:
+                role_id = cand
+                break
+    if not role_id:
+        for o in obj_sources:
+            rb = getattr(o, "role_binding", None)
+            role_ref = getattr(rb, "role", None) if rb is not None else None
+            cand = (
+                getattr(o, "role_id", None)
+                or getattr(role_ref, "subject_id", None)
+                or getattr(role_ref, "role_id", None)
+                or getattr(role_ref, "id", None)
+                or ""
+            )
+            role_id = str(cand or "").strip()
+            if role_id:
+                break
+
+    user_id = ""
+    for m in mapping_sources:
+        cand = str(m.get("user_id") or "").strip()
+        if cand:
+            user_id = cand
+            break
+    if not user_id:
+        for o in obj_sources:
+            scope_attr = getattr(o, "scope", None)
+            cand = getattr(o, "user_id", None) or getattr(scope_attr, "native_scope_id", None) or ""
+            user_id = str(cand or "").strip()
+            if user_id:
+                break
+
+    return {
+        "is_non_private": is_non_private,
+        "scope_kind": "group" if is_non_private else "private",
+        "has_explicit_envelope": has_explicit_envelope,
+        "role_id": role_id,
+        "user_id": user_id,
+    }
 
 
 def active_star(context: Any, name: str) -> Any | None:
@@ -109,7 +307,8 @@ class ExtensionWindow:
             declared = self._api.capabilities()
             self._methods = frozenset(declared.get("cep_v2_primitives") or ())
             offered = frozenset(declared.get("extension_data_capabilities") or ())
-            self._requested = _REQUESTED & offered if offered else _REQUESTED
+            all_supported = _REQUESTED | _OPTIONAL_CEP_V25_CAPS
+            self._requested = all_supported & offered if offered else _REQUESTED
             if self._methods and "record_external_afterglow" not in self._methods:
                 self._requested = self._requested - {"afterglow.record"}
             if not {"register_extension", "get_extension_target"} <= self._methods:
@@ -148,36 +347,44 @@ class ExtensionWindow:
     def permissions(self, role_id: str = "") -> dict[str, Any]:
         grant = self.target(role_id=role_id)
         allowed = set(grant.get("capabilities") or ())
+        core_requested = self._requested - _OPTIONAL_CEP_V25_CAPS
         return {
             "bound": grant["ok"],
             "reason": grant.get("reason", ""),
             "granted": sorted(allowed),
-            "pending": sorted(self._requested - allowed),
-            "unavailable": sorted(_REQUESTED - self._requested),
+            "pending": sorted(core_requested - allowed),
+            "unavailable": sorted(_REQUESTED - core_requested),
         }
 
     def callback_target(self, request: Any, capability: str) -> dict[str, Any] | None:
         """Correlate the event with its origin. A default role is never proof of a user."""
+        if inspect_cep_request_scope(request)["is_non_private"]:
+            return None
         raw = request if isinstance(request, Mapping) else {}
         nested = raw.get("payload")
         event = nested if isinstance(nested, Mapping) else {}
-        context = raw.get("context") or request
-        scope = getattr(context, "scope", None)
-        kind = getattr(getattr(scope, "kind", None), "value", None)
-        role = getattr(getattr(context, "role_binding", None), "role", None)
-        if kind == "group" or any(
-            source.get("scope_kind") == "group"
-            or source.get("scope") == "group"
-            or source.get("group_id")
-            for source in (raw, event)
-        ):
-            return None
-        actual = {
-            "window_id": getattr(context, "key", None),
-            "role_id": getattr(role, "subject_id", None),
-            "user_id": getattr(scope, "native_scope_id", None),
-            "account_id": getattr(scope, "account_id", None),
-        }
+        context = raw.get("context") if "context" in raw else request
+        if isinstance(context, Mapping):
+            ctx_scope_m = context.get("scope") if isinstance(context.get("scope"), Mapping) else {}
+            ctx_rb_m = context.get("role_binding") if isinstance(context.get("role_binding"), Mapping) else {}
+            ctx_role_m = ctx_rb_m.get("role") if isinstance(ctx_rb_m.get("role"), Mapping) else {}
+            actual = {
+                "window_id": context.get("window_id") or context.get("key"),
+                "role_id": context.get("role_id") or ctx_role_m.get("subject_id") or ctx_role_m.get("role_id"),
+                "user_id": context.get("user_id") or ctx_scope_m.get("native_scope_id"),
+                "account_id": context.get("account_id") or ctx_scope_m.get("account_id"),
+                "authorization_version": context.get("authorization_version"),
+            }
+        else:
+            scope = getattr(context, "scope", None)
+            role = getattr(getattr(context, "role_binding", None), "role", None)
+            actual = {
+                "window_id": getattr(context, "key", None) or getattr(context, "window_id", None),
+                "role_id": getattr(role, "subject_id", None) or getattr(context, "role_id", None),
+                "user_id": getattr(scope, "native_scope_id", None) or getattr(context, "user_id", None),
+                "account_id": getattr(scope, "account_id", None) or getattr(context, "account_id", None),
+                "authorization_version": getattr(context, "authorization_version", None),
+            }
         values = {k: raw.get(k) or event.get(k) or actual.get(k) for k in _TARGET}
         if not values["window_id"] and not all(
             values[k] for k in ("role_id", "user_id", "account_id")
@@ -284,7 +491,7 @@ class ExtensionWindow:
         if not self.registered or not self.is_active():
             return _rejected("unregistered_extension")
         requested = str(role_id or "").strip()
-        host_role = "" if requested in (self._primary_role, "default") else requested
+        host_role = "" if requested in (self._primary_role, "default", "companion") else requested
         clean_uid = str(user_id or "").strip()
         try:
             raw = self._call_get_extension_target(role_id=host_role, user_id=clean_uid)
@@ -332,10 +539,10 @@ class ExtensionWindow:
         ):
             return _rejected("missing_attribution")
         if (host_role and raw["role_id"] != host_role) or (
-            user_id and user_id != raw["user_id"]
+            clean_uid and clean_uid != raw["user_id"]
         ):
             return _rejected("identity_conflict")
-        if raw.get("scope", "private") != "private" or raw.get("group_id"):
+        if inspect_cep_request_scope(raw)["is_non_private"]:
             return _rejected("private_target_required")
         permissions = raw.get("capabilities")
         if not isinstance(permissions, (tuple, list, set, frozenset)):
@@ -365,10 +572,7 @@ class ExtensionWindow:
     def _prepare(
         self, name: str, request: Mapping[str, Any]
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        if (
-            request.get("scope") not in (None, "", "private")
-            or request.get("scope_kind") == "group"
-        ):
+        if inspect_cep_request_scope(request)["is_non_private"]:
             return _rejected("private_target_required"), {}
         grant = self.target(
             role_id=request.get("role_id") or "", user_id=request.get("user_id") or ""
@@ -396,7 +600,10 @@ class ExtensionWindow:
     def current(self, grant: Mapping[str, Any]) -> bool:
         if not grant.get("ok"):
             return False
-        current = self.target(role_id=grant["map_role_id"])
+        current = self.target(
+            role_id=grant["map_role_id"],
+            user_id=str(grant.get("user_id") or ""),
+        )
         return current.get("ok") is True and all(
             current[k] == grant[k] for k in (*_IDENTITY, "capabilities")
         )

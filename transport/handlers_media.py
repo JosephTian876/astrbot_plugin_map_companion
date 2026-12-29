@@ -22,8 +22,8 @@ from .http_core import (
     Upload,
     binary,
     cached_binary,
+    effective_request_scope,
     err,
-    internal_error,
     json_result,
     ok,
     route_handler,
@@ -67,15 +67,13 @@ def _private_media(handler):
     """Deny group views before accessing private storage or rendering a preview."""
     @functools.wraps(handler)
     async def guarded(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-        qs_fn = getattr(req, "qs", None)
-        scope = str(qs_fn("scope", "private") if callable(qs_fn) else "private").strip().lower()
-        if scope != "private":
+        if effective_request_scope(req) != "private":
             return err("仅限私聊窗口操作。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
         method = str(getattr(req, "method", "POST") or "POST").upper()
         is_multipart = bool(getattr(req, "is_multipart", False))
-        if method == "POST" and not is_multipart:
+        if method not in ("GET", "HEAD") and not is_multipart:
             payload = await req.json()
-            if isinstance(payload, dict) and any(payload.get(k) not in (None, "", "private") for k in ("scope", "scope_kind")):
+            if effective_request_scope(req, payload=payload if isinstance(payload, dict) else None) != "private":
                 return err("仅限私聊窗口操作。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
         result = await handler(ctx, req)
         result.headers["Cache-Control"] = _NO_STORE
@@ -97,7 +95,7 @@ def _image_scope(ctx: RouterContext, req: NeutralRequest) -> dict[str, Any]:
     return {
         "role_id": rid,
         "world_id": req.q("world_id") or (presence.world_id if presence else ""),
-        "public": req.qs("scope", "private").strip().lower() != "private",
+        "public": effective_request_scope(req) != "private",
     }
 
 
@@ -203,6 +201,8 @@ async def h_avatar_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult
     try:
         if req.is_multipart:
             upload = await req.multipart(("file",), MAX_AVATAR_UPLOAD_BYTES)
+            if effective_request_scope(req, fields=upload.fields) != "private":
+                return err("仅限私聊窗口操作。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
             if upload.too_large:
                 return err("头像图片超过 5 MB 大小上限，请压缩后再上传。", 400)
             if req.is_dashboard and not upload.found:
@@ -259,6 +259,8 @@ async def _avatar_user_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
     try:
         if req.is_multipart:
             upload = await req.multipart(("file", "avatar"), MAX_USER_AVATAR_UPLOAD_BYTES)
+            if effective_request_scope(req, fields=upload.fields) != "private":
+                return err("仅限私聊窗口操作。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
             if upload.too_large:
                 return err("用户头像超过 4 MB 大小上限，请压缩后再上传。", 400)
             if req.is_dashboard and not upload.found:
@@ -418,6 +420,8 @@ async def h_ui_prefs(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             return ok(await asyncio.to_thread(ctx.service.update_ui_prefs, payload))
         except Exception as exc:
             return safe_handler_error("route:ui_prefs_post", exc, "保存界面偏好失败，请稍后重试。", prefix="保存界面偏好失败：")
+    if effective_request_scope(req) != "private":
+        return ok({})
     try:
         return ok(await asyncio.to_thread(ctx.service.get_ui_prefs))
     except Exception as exc:
@@ -469,6 +473,8 @@ async def h_brand_icon_upload(ctx: RouterContext, req: NeutralRequest) -> HttpRe
     try:
         if req.is_multipart:
             upload = await req.multipart(("file",), MAX_AVATAR_UPLOAD_BYTES)
+            if effective_request_scope(req, fields=upload.fields) != "private":
+                return err("仅限私聊窗口操作。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
             if upload.too_large:
                 return err("插件图标超过 5 MB 大小上限，请压缩后再上传。", 400)
             if req.is_dashboard and not upload.found:
@@ -513,7 +519,7 @@ async def h_brand_icon_reset(ctx: RouterContext, req: NeutralRequest) -> HttpRes
 async def h_scene_preview_prompt(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
-        scope = str(payload.get("scope") or payload.get("scope_kind") or "private").strip().lower()
+        scope = effective_request_scope(req, payload=payload)
         refine_raw = payload.get("refine_prompt_with_llm")
         refine_flag = None if refine_raw is None else bool(refine_raw)
         res = await ctx.scene_art_bridge.preview_scene_prompt(
@@ -537,7 +543,7 @@ async def h_scene_generate_art(ctx: RouterContext, req: NeutralRequest) -> HttpR
     try:
         payload = await req.json()
         bridge = ctx.scene_art_bridge
-        scope = str(payload.get("scope") or payload.get("scope_kind") or "private").strip().lower()
+        scope = effective_request_scope(req, payload=payload)
         aspect_ratio = str(payload.get("aspect_ratio") or "").strip()
         if bool(payload.get("auto")):
             res = await bridge.maybe_auto_generate_scene_art(
@@ -548,6 +554,8 @@ async def h_scene_generate_art(ctx: RouterContext, req: NeutralRequest) -> HttpR
                 aspect_ratio=aspect_ratio,
             )
             return ok(res)
+        if scope != "private":
+            return err("群聊模式下禁止手动绘制场景。", 403, strict=True)
 
         mode = str(payload.get("mode") or "generate").strip().lower()
         prompt_mode = str(payload.get("prompt_mode") or "blend_scene").strip().lower()
@@ -710,12 +718,13 @@ async def h_photos_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         except (TypeError, ValueError):
             limit = 80
         include_data = req.q_flag("data")
+        eff_scope = effective_request_scope(req)
         res = await asyncio.to_thread(
             ctx.service.list_unified_photos,
             world_id=req.q("world_id") or None,
             place_id=req.q("place_id") or None,
             role_id=req.q("role_id") or None,
-            scope=req.q("scope") or "private",
+            scope=eff_scope,
             limit=limit,
         )
         if include_data:
@@ -731,7 +740,7 @@ async def h_photos_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
                         scope = {
                             "role_id": item.get("role_id") or req.q("role_id") or "",
                             "world_id": res.get("world_id") or "",
-                            "public": req.qs("scope", "private").strip().lower() != "private",
+                            "public": eff_scope != "private",
                         }
                         if pk:
                             loaded = bridge.get_photo_pin_data_url(pk, **scope)
@@ -753,11 +762,13 @@ async def h_photos_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 async def h_photos_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         # Dashboard legacy handler was JSON-only (never parsed multipart).
+        if req.is_multipart and req.is_dashboard:
+            return err("该接口不支持 multipart 请求。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
         if req.is_multipart and not req.is_dashboard:
             upload = await req.multipart(("file",), MAX_PHOTO_UPLOAD_BYTES)
             if upload.too_large:
                 return err("照片超过 8 MB 大小上限，请压缩后再上传。", 400)
-            if any(upload.fields.get(k) not in ("private", "", None) for k in ("scope", "scope_kind")):
+            if effective_request_scope(req, fields=upload.fields) != "private":
                 return err("仅限私聊窗口操作。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
             caption = str(upload.fields.get("caption") or "").strip() if "caption" in upload.fields else ""
             return ok(
@@ -852,8 +863,8 @@ async def h_world_template_preview(ctx: RouterContext, req: NeutralRequest) -> H
 
 @route_handler("world_snapshots_list")
 async def h_world_snapshots_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    if req.qs("scope", "private") != "private":
-        return err("仅私人窗口可操作存档。", 403)
+    if effective_request_scope(req) != "private":
+        return err("仅私人窗口可操作存档。", 403, strict=True)
     try:
         try:
             limit = int(req.q("limit") or 60)
@@ -872,10 +883,12 @@ async def h_world_snapshots_list(ctx: RouterContext, req: NeutralRequest) -> Htt
 
 @route_handler("world_snapshots_create")
 async def h_world_snapshots_create(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    if req.qs("scope", "private") != "private":
-        return err("仅私人窗口可操作存档。", 403)
+    if effective_request_scope(req) != "private":
+        return err("仅私人窗口可操作存档。", 403, strict=True)
     try:
         payload = await req.json()
+        if effective_request_scope(req, payload=payload) != "private":
+            return err("仅私人窗口可操作存档。", 403, strict=True)
         return ok(await asyncio.to_thread(ctx.service.create_world_snapshot, payload))
     except Exception as exc:
         return safe_handler_error("route:world_snapshots_create", exc, "创建世界存档失败，请稍后重试。")
@@ -888,11 +901,13 @@ def _path_snapshot_id(req: NeutralRequest) -> str:
 
 @route_handler("world_snapshot_restore")
 async def h_world_snapshot_restore(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    if req.qs("scope", "private") != "private":
-        return err("仅私人窗口可操作存档。", 403)
+    if effective_request_scope(req) != "private":
+        return err("仅私人窗口可操作存档。", 403, strict=True)
     try:
         sid = _path_snapshot_id(req)
         payload = await req.json()
+        if effective_request_scope(req, payload=payload) != "private":
+            return err("仅私人窗口可操作存档。", 403, strict=True)
         return ok(await ctx.service.restore_world_snapshot(sid, payload=payload))
     except Exception as exc:
         return safe_handler_error("route:world_snapshot_restore", exc, "恢复世界存档失败，请稍后重试。")
@@ -900,10 +915,12 @@ async def h_world_snapshot_restore(ctx: RouterContext, req: NeutralRequest) -> H
 
 @route_handler("world_snapshot_restore_post")
 async def h_world_snapshot_restore_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    if req.qs("scope", "private") != "private":
-        return err("仅私人窗口可操作存档。", 403)
+    if effective_request_scope(req) != "private":
+        return err("仅私人窗口可操作存档。", 403, strict=True)
     try:
         payload = await req.json()
+        if effective_request_scope(req, payload=payload) != "private":
+            return err("仅私人窗口可操作存档。", 403, strict=True)
         sid = str(payload.get("snapshot_id") or "").strip()
         return ok(await ctx.service.restore_world_snapshot(sid, payload=payload))
     except Exception as exc:
@@ -912,8 +929,8 @@ async def h_world_snapshot_restore_post(ctx: RouterContext, req: NeutralRequest)
 
 @route_handler("world_snapshot_delete")
 async def h_world_snapshot_delete(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    if req.qs("scope", "private") != "private":
-        return err("仅私人窗口可操作存档。", 403)
+    if effective_request_scope(req) != "private":
+        return err("仅私人窗口可操作存档。", 403, strict=True)
     try:
         return ok(await asyncio.to_thread(ctx.service.delete_world_snapshot, _path_snapshot_id(req), role_id=req.q("role_id")))
     except Exception as exc:
@@ -922,10 +939,12 @@ async def h_world_snapshot_delete(ctx: RouterContext, req: NeutralRequest) -> Ht
 
 @route_handler("world_snapshot_delete_post")
 async def h_world_snapshot_delete_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    if req.qs("scope", "private") != "private":
-        return err("仅私人窗口可操作存档。", 403)
+    if effective_request_scope(req) != "private":
+        return err("仅私人窗口可操作存档。", 403, strict=True)
     try:
         payload = await req.json()
+        if effective_request_scope(req, payload=payload) != "private":
+            return err("仅私人窗口可操作存档。", 403, strict=True)
         sid = str(payload.get("snapshot_id") or "").strip()
         return ok(await asyncio.to_thread(ctx.service.delete_world_snapshot, sid, role_id=payload.get("role_id") or req.q("role_id")))
     except Exception as exc:
@@ -953,8 +972,8 @@ async def h_world_generate_from_persona(ctx: RouterContext, req: NeutralRequest)
 @route_handler("world_export")
 async def h_world_export(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        if req.qs("scope", "private") != "private":
-            return err("仅私人窗口可以导出世界模板。", 403)
+        if effective_request_scope(req) != "private":
+            return err("仅私人窗口可以导出世界模板。", 403, strict=True)
         exported = await asyncio.to_thread(
             ctx.service.export_world_json,
             world_id=req.q("world_id") or None,
@@ -981,9 +1000,11 @@ async def h_world_export(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 @route_handler("world_import")
 async def h_world_import(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        if req.qs("scope", "private") != "private":
-            return err("仅私人窗口可以导入世界。", 403)
+        if effective_request_scope(req) != "private":
+            return err("仅私人窗口可以导入世界。", 403, strict=True)
         payload = await req.json()
+        if effective_request_scope(req, payload=payload) != "private":
+            return err("仅私人窗口可以导入世界。", 403, strict=True)
         return ok(await ctx.service.import_world_json(payload))
     except Exception as exc:
         return safe_handler_error("route:world_import", exc, "导入世界数据失败，请稍后重试。")
@@ -1110,11 +1131,13 @@ async def h_world_backdrop_edit(ctx: RouterContext, req: NeutralRequest) -> Http
 async def h_world_backdrop_upload(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         # Dashboard legacy handler was JSON-only (never parsed multipart).
+        if req.is_multipart and req.is_dashboard:
+            return err("该接口不支持 multipart 请求。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
         if req.is_multipart and not req.is_dashboard:
             upload = await req.multipart(("file",), MAX_PHOTO_UPLOAD_BYTES)
             if upload.too_large:
                 return err("底图图片超过 8 MB 大小上限，请压缩后再上传。", 400)
-            if any(upload.fields.get(k) not in ("private", "", None) for k in ("scope", "scope_kind")):
+            if effective_request_scope(req, fields=upload.fields) != "private":
                 return err("仅限私聊窗口操作。", 403, strict=True, headers={"Cache-Control": _NO_STORE})
             return ok(
                 await asyncio.to_thread(

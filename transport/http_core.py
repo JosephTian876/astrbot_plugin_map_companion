@@ -326,6 +326,12 @@ class NeutralRequest:
 
     # ------------------------------------------------------------ Bodies
     async def json(self, *, require_object: bool = False) -> dict[str, Any]:
+        if self.is_multipart:
+            self._json_object = False
+            self._json_cache = {}
+            if require_object:
+                raise ValueError("请求正文必须是有效的 JSON 对象。")
+            return self._json_cache
         if self._json_cache is None:
             data: Any = {}
             if self._json_loader is not None:
@@ -448,6 +454,81 @@ def route_handler(*keys: str) -> Callable[[Handler], Handler]:
     return _decorator
 
 
+def effective_request_scope(
+    req: NeutralRequest | Any,
+    payload: Mapping[str, Any] | None = None,
+    fields: Mapping[str, Any] | None = None,
+) -> str:
+    """Fail-closed effective scope across all query values (HPP-safe), JSON body, and multipart fields.
+
+    If ANY source or duplicate query/field value carries a non-empty ``scope`` or ``scope_kind``
+    other than ``"private"``, returns ``"group"`` so later/body fields can never override a group scope.
+    """
+    def _iter_values(mapping: Any, key: str) -> list[Any]:
+        if mapping is None:
+            return []
+        for multi_attr in ("getall", "getlist"):
+            fn = getattr(mapping, multi_attr, None)
+            if callable(fn):
+                try:
+                    vals = fn(key)
+                    if isinstance(vals, (list, tuple)):
+                        return list(vals)
+                except KeyError:
+                    return []
+                except Exception:
+                    pass
+        multi_items_fn = getattr(mapping, "multi_items", None)
+        if callable(multi_items_fn):
+            try:
+                return [v for k, v in multi_items_fn() if k == key]
+            except Exception:
+                pass
+        lists_fn = getattr(mapping, "lists", None)
+        if callable(lists_fn):
+            try:
+                for k, vals in lists_fn():
+                    if k == key:
+                        return list(vals)
+                return []
+            except Exception:
+                pass
+        get_fn = getattr(mapping, "get", None)
+        if callable(get_fn):
+            try:
+                v = get_fn(key)
+            except Exception:
+                v = None
+            if isinstance(v, (list, tuple)):
+                return list(v)
+            return [] if v is None else [v]
+        return []
+
+    query_obj = getattr(req, "query", None)
+    checked_query = False
+    if query_obj is not None:
+        checked_query = True
+        for key in ("scope", "scope_kind"):
+            for raw_val in _iter_values(query_obj, key):
+                val = str(raw_val or "").strip().lower()
+                if val and val != "private":
+                    return "group"
+    qs_fn = getattr(req, "qs", None)
+    if not checked_query and callable(qs_fn):
+        for key in ("scope", "scope_kind"):
+            val = str(qs_fn(key) or "").strip().lower()
+            if val and val != "private":
+                return "group"
+    for mapping in (payload, fields):
+        if mapping is not None:
+            for key in ("scope", "scope_kind"):
+                for raw_val in _iter_values(mapping, key):
+                    val = str(raw_val or "").strip().lower()
+                    if val and val != "private":
+                        return "group"
+    return "private"
+
+
 def body_call(
     method: str,
     *,
@@ -466,12 +547,10 @@ def body_call(
             payload = await req.json(require_object=method in ("cancel_itinerary", "plan_itinerary", "respond_arrival_prompt", "queue_next_stop"))
             if method == "cancel_itinerary" and not payload:
                 return err("请指定要取消的行程。", 400)
-            scope = req.qs("scope").strip().lower()
-            if scope and scope != "private":
-                payload = {**payload, "scope": "group"}
-            if method in ("pin_photo", "update_photo_pin", "add_memory", "cancel_itinerary", "plan_itinerary") and any(
-                payload.get(k) not in ("private", "", None) for k in ("scope", "scope_kind")
-            ):
+            eff_scope = effective_request_scope(req, payload=payload)
+            if eff_scope != "private":
+                payload = {**payload, "scope": "group", "scope_kind": "group"}
+            if method in ("pin_photo", "update_photo_pin", "add_memory", "cancel_itinerary", "plan_itinerary") and eff_scope != "private":
                 return err("仅限私聊窗口操作。", 403, strict=True)
             fn = getattr(ctx.service, method)
             if inspect.iscoroutinefunction(fn):
@@ -481,6 +560,9 @@ def body_call(
                 if inspect.isawaitable(res):
                     res = await res
             return ok(res)
+        except PermissionError as exc:
+            msg = sanitize_user_error(exc, fallback="群聊模式下禁止执行私密修改或敏感操作。")
+            return err(msg, 403, strict=True)
         except ValueError as exc:
             ve_status = value_error_status if value_error_status is not None else status
             msg = sanitize_user_error(exc)

@@ -181,7 +181,7 @@ if __package__:
     )
     from .core.performance_tuner import normalize_render_tier_id
     from .transport import http_router
-    from .transport.pack_upload import dashboard_parts, spool_pack
+    from .transport.pack_upload import dashboard_parts, is_upload_file, spool_pack
     from .transport.http_core import (
         DASHBOARD,
         HttpResult,
@@ -214,7 +214,7 @@ else:
     )
     from core.performance_tuner import normalize_render_tier_id
     from transport import http_router
-    from transport.pack_upload import dashboard_parts, spool_pack
+    from transport.pack_upload import dashboard_parts, is_upload_file, spool_pack
     from transport.http_core import (
         DASHBOARD,
         HttpResult,
@@ -373,8 +373,34 @@ def _binary_dashboard_response(
     return payload
 
 
+def _dashboard_content_type(req: Any) -> str:
+    if req is None:
+        return ""
+    try:
+        ct = str(getattr(req, "content_type", "") or "").strip()
+        if ct:
+            return ct.lower()
+    except Exception:
+        pass
+    try:
+        hdrs = getattr(req, "headers", None)
+        if hdrs is not None:
+            for k in ("content-type", "Content-Type"):
+                val = hdrs.get(k)
+                if val:
+                    return str(val).strip().lower()
+            for k, v in hdrs.items():
+                if str(k).lower() == "content-type" and v:
+                    return str(v).strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
 async def _dashboard_json(req: Any) -> dict[str, Any] | None:
     if req is None:
+        return None
+    if _dashboard_content_type(req).startswith("multipart/"):
         return None
     for attr in ("get_json", "json"):
         fn = getattr(req, attr, None)
@@ -418,13 +444,69 @@ async def _dashboard_read_multipart(
             form_val = form_attr() if callable(form_attr) else form_attr
             if inspect.isawaitable(form_val):
                 form_val = await form_val
-            if isinstance(form_val, Mapping):
-                for fk, fv in form_val.items():
-                    if fk is not None and fv is not None:
-                        upload.fields[str(fk)] = str(fv)
+            if form_val is not None:
+                pairs: list[tuple[Any, Any]] = []
+                if callable(getattr(form_val, "lists", None)):
+                    for fk, fvals in form_val.lists():
+                        for fv in fvals:
+                            pairs.append((fk, fv))
+                elif callable(getattr(form_val, "multi_items", None)):
+                    pairs.extend(form_val.multi_items())
+                else:
+                    if callable(getattr(form_val, "items", None)):
+                        pairs.extend(form_val.items())
+                    for sk in ("scope", "scope_kind"):
+                        sv = None
+                        for m_attr in ("getall", "getlist"):
+                            m_fn = getattr(form_val, m_attr, None)
+                            if callable(m_fn):
+                                try:
+                                    sv = m_fn(sk)
+                                    break
+                                except KeyError:
+                                    sv = []
+                                    break
+                                except Exception:
+                                    pass
+                        if isinstance(sv, (list, tuple)):
+                            for item_v in sv:
+                                pairs.append((sk, item_v))
+                        elif not pairs:
+                            g_fn = getattr(form_val, "get", None)
+                            if callable(g_fn):
+                                g_val = g_fn(sk)
+                                if g_val is not None:
+                                    pairs.append((sk, g_val))
+                for fk, fv in pairs:
+                    if fk is None or fv is None:
+                        continue
+                    k_str = str(fk)
+                    if is_upload_file(fv):
+                        if k_str in ("scope", "scope_kind"):
+                            upload.fields[k_str] = "group"
+                        elif k_str in file_fields and not upload.found:
+                            read_fn = getattr(fv, "read", None)
+                            if callable(read_fn):
+                                upload.found = True
+                                upload.filename = getattr(fv, "filename", None)
+                                raw_res = read_fn(max_bytes + 1) if max_bytes is not None else read_fn()
+                                raw = await raw_res if inspect.isawaitable(raw_res) else raw_res
+                                upload.data = raw if isinstance(raw, (bytes, bytearray)) else bytes(raw or b"")
+                                if max_bytes is not None and len(upload.data) > max_bytes:
+                                    upload.too_large = True
+                        continue
+                    v_str = str(fv).strip()
+                    if k_str in ("scope", "scope_kind"):
+                        prev = str(upload.fields.get(k_str) or "").strip().lower()
+                        if (prev and prev != "private") or (v_str and v_str.lower() != "private"):
+                            upload.fields[k_str] = "group"
+                        else:
+                            upload.fields[k_str] = v_str
+                    else:
+                        upload.fields[k_str] = str(fv)
         except Exception:
-            pass
-    if not hasattr(raw_req, "files"):
+            upload.fields["scope"] = "group"
+    if upload.found or not hasattr(raw_req, "files"):
         return upload
     files_attr = getattr(raw_req, "files", None)
     files = files_attr() if callable(files_attr) else files_attr
@@ -638,6 +720,7 @@ class MapCompanionPlugin(Star):
             llm_tool_sync_fn=self._sync_single_llm_tool,
             cottage_style_sync_fn=self.companion_bridge.sync_cottage_house_style if bridge_enabled else None,
             room_sync_fn=self.companion_bridge.push_room_sync if bridge_enabled else None,
+            room_sync_status_fn=self.companion_bridge.get_room_sync_status if bridge_enabled else None,
             autonomous_photo_moment_fn=self.companion_bridge.submit_autonomous_photo_moment if bridge_enabled else None,
             cep_afterglow_fn=self.companion_bridge.record_cep_v2_afterglow if bridge_enabled else None,
             proactive_dispatch_fn=self.companion_bridge.dispatch_proactive_candidate_async if bridge_enabled else None,
@@ -699,20 +782,12 @@ class MapCompanionPlugin(Star):
         ctype = ""
         hdrs: dict[str, str] = {}
         remote = ""
-        has_files = False
         if raw_req is not None:
             try:
                 method = str(getattr(raw_req, "method", "GET") or "GET").upper()
             except Exception:
                 method = "GET"
-            try:
-                ctype = str(getattr(raw_req, "content_type", "") or "").lower()
-            except Exception:
-                ctype = ""
-            try:
-                has_files = hasattr(raw_req, "files")
-            except Exception:
-                has_files = False
+            ctype = _dashboard_content_type(raw_req)
             try:
                 client = getattr(raw_req, "client", None)
                 remote = str(
@@ -737,7 +812,7 @@ class MapCompanionPlugin(Star):
             path_params=path_params,
             headers=hdrs,
             content_type=ctype,
-            is_multipart=ctype.startswith("multipart/") and has_files,
+            is_multipart=ctype.startswith("multipart/"),
             json_loader=lambda: _dashboard_json(raw_req),
             multipart_loader=lambda fields, max_bytes, spool_dir=None: _dashboard_read_multipart(
                 raw_req, fields, max_bytes, spool_dir=spool_dir
@@ -748,7 +823,7 @@ class MapCompanionPlugin(Star):
         )
 
     def _make_dashboard_view(self, spec: http_router.RouteSpec) -> Any:
-        handler = http_router.shared_handler(spec)
+        http_router.shared_handler(spec)
         param_names = spec.param_names()
 
         async def _bound_view(plugin_self: MapCompanionPlugin, *args: Any, **kwargs: Any) -> Any:
@@ -757,7 +832,7 @@ class MapCompanionPlugin(Star):
                 path_params[name] = val
             path_params.update(kwargs)
             req = plugin_self._build_dashboard_request(path_params)
-            result = await handler(plugin_self._router_ctx, req)
+            result = await http_router.dispatch_route(spec, plugin_self._router_ctx, req)
             return await _to_dashboard_response_async(result)
 
         _bound_view.__name__ = f"_api_{spec.handler}"

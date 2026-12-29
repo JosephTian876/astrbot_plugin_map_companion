@@ -12,6 +12,7 @@ from .http_core import (
     HttpResult,
     NeutralRequest,
     RouterContext,
+    effective_request_scope,
     empty,
     err,
     ok,
@@ -22,7 +23,7 @@ from .http_core import (
 
 
 def _scope(req: NeutralRequest) -> str:
-    return "group" if str(req.q("scope") or "private").strip().lower() == "group" else "private"
+    return effective_request_scope(req)
 
 
 def _user_id(req: NeutralRequest) -> str | None:
@@ -51,7 +52,7 @@ async def legacy_footprints_claim(ctx: RouterContext, req: NeutralRequest) -> Ht
         payload = await req.json()
         if not isinstance(payload, dict):
             payload = {}
-        eff_scope = str(payload.get("scope") or _scope(req) or "private").strip().lower()
+        eff_scope = effective_request_scope(req, payload=payload)
         if eff_scope != "private":
             return err("仅限私聊主人窗口认领历史足迹。", 403)
         res = await asyncio.to_thread(
@@ -71,6 +72,8 @@ async def legacy_footprints_claim(ctx: RouterContext, req: NeutralRequest) -> Ht
 @route_handler("laya_gate_status")
 async def laya_gate_status(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
+        if effective_request_scope(req) != "private":
+            return err("仅私聊窗口可读取绘景门控与配额状态。", 403, strict=True)
         res = await asyncio.to_thread(
             ctx.service.laya_gate_status_snapshot,
             role_id=req.q("role_id") or None,
@@ -83,11 +86,11 @@ async def laya_gate_status(ctx: RouterContext, req: NeutralRequest) -> HttpResul
 @route_handler("laya_gate_update")
 async def laya_gate_update(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
-        if _scope(req) != "private":
-            return err("仅私聊窗口可修改绘景门控配置。", 403)
         payload = await req.json()
         if not isinstance(payload, dict):
             return err("请求体必须为 JSON 对象。", 400)
+        if effective_request_scope(req, payload=payload) != "private":
+            return err("仅私聊窗口可修改绘景门控配置。", 403)
         res = await ctx.service.update_laya_gate_settings(payload)
         return ok(res)
     except Exception as exc:
@@ -115,7 +118,7 @@ async def window_interact(ctx: RouterContext, req: NeutralRequest) -> HttpResult
         payload = await req.json()
         if not isinstance(payload, dict):
             return err("请求体必须为 JSON 对象。", 400)
-        eff_scope = str(payload.get("scope") or _scope(req) or "private").strip().lower()
+        eff_scope = effective_request_scope(req, payload=payload)
         if eff_scope != "private":
             return err("仅私聊窗口可以进行小窗微互动。", 403)
         res = await ctx.service.perform_window_interaction(
@@ -154,7 +157,7 @@ async def steps_sync(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         payload = await req.json()
         if not isinstance(payload, dict):
             return err("请求体必须为 JSON 对象。", 400)
-        eff_scope = str(payload.get("scope") or _scope(req) or "private").strip().lower()
+        eff_scope = effective_request_scope(req, payload=payload)
         if eff_scope != "private":
             return err("仅私聊主人窗口可以同步步数。", 403)
         raw_daily = payload.get("daily_steps", payload.get("steps"))
@@ -271,7 +274,7 @@ async def postcards_voice_note(ctx: RouterContext, req: NeutralRequest) -> HttpR
         payload = await req.json()
         if not isinstance(payload, dict):
             return err("请求体必须为 JSON 对象。", 400)
-        eff_scope = str(payload.get("scope") or _scope(req) or "private").strip().lower()
+        eff_scope = effective_request_scope(req, payload=payload)
         if eff_scope != "private":
             return err("仅私聊窗口可以给明信片添加语音便签。", 403)
         res = await asyncio.to_thread(
@@ -312,7 +315,7 @@ async def story_arc_advance(ctx: RouterContext, req: NeutralRequest) -> HttpResu
         payload = await req.json()
         if not isinstance(payload, dict):
             payload = {}
-        eff_scope = str(payload.get("scope") or _scope(req) or "private").strip().lower()
+        eff_scope = effective_request_scope(req, payload=payload)
         if eff_scope != "private":
             return err("仅私聊窗口可以推进微剧情弧。", 403)
         res = await ctx.service.advance_story_arc(

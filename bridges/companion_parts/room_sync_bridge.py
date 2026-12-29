@@ -8,6 +8,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from .. import diagnostics
+try:
+    from ...core.services.role_scope import current_scope
+except ImportError:
+    from core.services.role_scope import current_scope
 from .helpers import (
     CEP_ACTIVITY_SCHEMA,
     HOUSE_STYLE_PRESETS,
@@ -77,6 +81,100 @@ class RoomSyncBridgeMixin:
         return dict(res) if isinstance(res, Mapping) else {"accepted": bool(res)}
 
     # ---------------------------------- Stage II: cottage <-> map room sync (companion.room-sync.v1)
+    def _record_room_sync_receipt(
+        self,
+        *,
+        role_id: str = "",
+        user_id: str = "",
+        revision: Any = 0,
+        house_style: str = "",
+        direction: str = "pull",
+        source_plugin: str = "",
+    ) -> None:
+        """Record a real confirmed room-sync receipt ONLY when ``revision > 0`` (per ``(user_id, role_id)``)."""
+        if type(revision) is not int or revision <= 0:
+            return
+        receipt = {
+            "confirmed": True,
+            "revision": revision,
+            "house_style": normalize_house_style(house_style) if house_style else "",
+            "direction": str(direction or "pull"),
+            "source_plugin": str(source_plugin or ""),
+            "sync_scope": "house_style_only",
+            "updated_at": utc_now_iso(),
+        }
+        receipts = getattr(self, "_room_sync_receipts", None)
+        if not isinstance(receipts, dict):
+            return
+        lock = getattr(self, "_cache_lock", None)
+        raw_rid = str(role_id or "").strip()
+        rid = self.resolve_map_role_id(raw_rid) if raw_rid else ""
+        uid = str(user_id or "").strip()
+        key = (uid, rid)
+        if lock is not None:
+            with lock:
+                receipts[key] = receipt
+        else:
+            receipts[key] = receipt
+
+    def get_room_sync_status(self, role_id: str = "", *, user_id: str = "") -> dict[str, Any]:
+        """Return honest confirmed room-sync receipt status (per ``(user_id, role_id)`` isolated; disabled/revoked -> False)."""
+        raw_rid = str(role_id or "").strip()
+        rid = self.resolve_map_role_id(raw_rid) if raw_rid else ""
+        eff_uid = str(user_id or current_scope()[0] or "").strip()
+        enabled = self._room_enabled()
+        cap_granted = True
+        api = self._available_api()
+        if isinstance(api, ExtensionWindow):
+            grant = self._window_target(role_id=rid, user_id=eff_uid)
+            cap_granted = bool(grant and "room_state.sync" in (grant.get("capabilities") or ()))
+            if grant and grant.get("user_id"):
+                eff_uid = str(grant["user_id"]).strip()
+        elif api is None:
+            cap_granted = False
+        if not enabled or not cap_granted:
+            return {
+                "confirmed": False,
+                "synced": False,
+                "revision": 0,
+                "confirmed_revision": 0,
+                "house_style": "",
+                "direction": "",
+                "updated_at": "",
+                "sync_scope": "house_style_only",
+                "capability_granted": bool(cap_granted),
+                "enabled": bool(enabled),
+            }
+        receipts = getattr(self, "_room_sync_receipts", None)
+        rec = None
+        if isinstance(receipts, dict):
+            lock = getattr(self, "_cache_lock", None)
+            if lock is not None:
+                with lock:
+                    raw_rec = receipts.get((eff_uid, rid))
+                    if raw_rec is None and not eff_uid and not isinstance(api, ExtensionWindow):
+                        raw_rec = receipts.get(("", rid))
+                    rec = dict(raw_rec) if isinstance(raw_rec, Mapping) else None
+            else:
+                raw_rec = receipts.get((eff_uid, rid))
+                if raw_rec is None and not eff_uid and not isinstance(api, ExtensionWindow):
+                    raw_rec = receipts.get(("", rid))
+                rec = dict(raw_rec) if isinstance(raw_rec, Mapping) else None
+        rev = int(rec.get("revision") or 0) if isinstance(rec, Mapping) else 0
+        confirmed = bool(rev > 0)
+        return {
+            "confirmed": confirmed,
+            "synced": confirmed,
+            "revision": rev,
+            "confirmed_revision": rev,
+            "house_style": str((rec or {}).get("house_style") or ""),
+            "direction": str((rec or {}).get("direction") or ""),
+            "updated_at": str((rec or {}).get("updated_at") or ""),
+            "sync_scope": "house_style_only",
+            "capability_granted": True,
+            "enabled": True,
+        }
+
     def _room_enabled(self) -> bool:
         return bool(
             self._is_enabled_fn()
@@ -98,7 +196,7 @@ class RoomSyncBridgeMixin:
             user_id=grant["user_id"],
             authorization_version=grant["authorization_version"],
         )
-        if not isinstance(result, Mapping) or result.get("ok") is not True or not api.current(grant):
+        if discard_awaitable(result) or not isinstance(result, Mapping) or result.get("ok") is not True or not api.current(grant):
             return None
         state = result.get("state")
         if (
@@ -107,6 +205,15 @@ class RoomSyncBridgeMixin:
             or type(state.get("revision")) is not int
         ):
             return None
+        if state["revision"] > 0:
+            self._record_room_sync_receipt(
+                role_id=self.resolve_map_role_id(grant["map_role_id"]),
+                user_id=str(grant.get("user_id") or ""),
+                revision=state["revision"],
+                house_style=str(state.get("house_style") or ""),
+                direction="pull",
+                source_plugin=str(state.get("source_plugin") or ""),
+            )
         return state
 
     def _update_window_style(self, api, grant, style, expected=None):
@@ -117,7 +224,7 @@ class RoomSyncBridgeMixin:
         revision = current["revision"]
         if expected is not None and (type(expected) is not int or expected != revision):
             return {**unavailable, "reason": "revision_conflict"}
-        if current.get("house_style") != style:
+        if revision <= 0 or current.get("house_style") != style:
             result = api.sync_room_state(
                 "apply",
                 {"house_style": style, "source_plugin": PLUGIN_ID, "expected_revision": revision},
@@ -125,7 +232,7 @@ class RoomSyncBridgeMixin:
                 user_id=grant["user_id"],
                 authorization_version=grant["authorization_version"],
             )
-            if not isinstance(result, Mapping) or result.get("ok") is not True:
+            if discard_awaitable(result) or not isinstance(result, Mapping) or result.get("ok") is not True:
                 return {**unavailable, "reason": "host_rejected"}
             current = result.get("state")
             if (
@@ -137,12 +244,23 @@ class RoomSyncBridgeMixin:
                 return unavailable
         if self._host_api is not api or not api.current(grant):
             return {**unavailable, "reason": "authorization_changed"}
+        confirmed_rev = current["revision"] if type(current.get("revision")) is int else 0
+        if confirmed_rev > 0:
+            self._record_room_sync_receipt(
+                role_id=self.resolve_map_role_id(grant["map_role_id"]),
+                user_id=str(grant.get("user_id") or ""),
+                revision=confirmed_rev,
+                house_style=style,
+                direction="push",
+                source_plugin=PLUGIN_ID,
+            )
         return {
             "schema": ROOM_SYNC_SCHEMA,
-            "synced": True,
+            "synced": bool(confirmed_rev > 0),
+            "confirmed": bool(confirmed_rev > 0),
             "direction": "push",
             "house_style": style,
-            "revision": current["revision"],
+            "revision": confirmed_rev,
         }
 
     async def on_room_sync(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -192,7 +310,17 @@ class RoomSyncBridgeMixin:
         except Exception as exc:
             diagnostics.logger.debug("Inbound room sync skipped: %s", type(exc).__name__)
             return {**no, "reason": "apply_failed"}
-        return {"schema": ROOM_SYNC_SCHEMA, **dict(result)}
+        out = {"schema": ROOM_SYNC_SCHEMA, **dict(result)}
+        if out.get("ok") and type(out.get("revision")) is int and out["revision"] > 0:
+            self._record_room_sync_receipt(
+                role_id=role,
+                user_id=str((grant.get("user_id") if grant else "") or payload.get("user_id") or ""),
+                revision=out["revision"],
+                house_style=str(payload.get("house_style") or payload.get("houseStyle") or payload.get("decor_style") or ""),
+                direction="pull",
+                source_plugin=str(payload.get("source_plugin") or "private_companion"),
+            )
+        return out
 
     async def push_room_sync(self, payload: Mapping[str, Any] | None) -> bool:
         """Outbound map -> cottage ``companion.room-sync.v1`` push (capability-probed, never raises).
@@ -216,10 +344,12 @@ class RoomSyncBridgeMixin:
         if not style:
             return False
         if isinstance(api, ExtensionWindow):
-            grant = self._window_target(role_id=doc["role_id"], user_id=doc["user_id"])
-            result = await asyncio.to_thread(
-                self._update_window_style, api, grant, style, payload.get("expected_revision")
-            )
+            def _push_window_style_sync() -> dict[str, Any]:
+                eff_uid = str(doc.get("user_id") or current_scope()[0] or "").strip()
+                grant = self._window_target(role_id=doc["role_id"], user_id=eff_uid)
+                return self._update_window_style(api, grant, style, payload.get("expected_revision"))
+
+            result = await asyncio.to_thread(_push_window_style_sync)
             return bool(result["synced"])
         ids = self._identity_kwargs(api, user_id=doc["user_id"], role_id=doc["role_id"])
         doc = {key: doc[key] for key in ("schema", "origin", "role_id", "user_id", "decor_style", "updated_at")}
@@ -231,7 +361,20 @@ class RoomSyncBridgeMixin:
                     prim_payload["expected_revision"] = payload["expected_revision"]
                 if sync_prim.can_call("apply", prim_payload, **ids):
                     res = await settle_awaitable(sync_prim.call("apply", prim_payload, **ids), timeout=3.0)
-                    return _room_confirmed(res)
+                    if _room_confirmed(res):
+                        st = res.get("state") if isinstance(res, Mapping) and isinstance(res.get("state"), Mapping) else (res if isinstance(res, Mapping) else {})
+                        rev = st.get("revision") if isinstance(st, Mapping) else None
+                        if type(rev) is int and rev > 0:
+                            self._record_room_sync_receipt(
+                                role_id=doc["role_id"],
+                                user_id=str(doc.get("user_id") or ""),
+                                revision=rev,
+                                house_style=style,
+                                direction="push",
+                                source_plugin=PLUGIN_ID,
+                            )
+                        return True
+                    return False
 
             # Legacy fallback: apply_room_sync / patch_cottage_room_layout
             native = caps.first(("apply_room_sync", "push_room_sync", "on_room_sync"))
@@ -267,7 +410,8 @@ class RoomSyncBridgeMixin:
             return None
         api = self._available_api(host_api)
         if isinstance(api, ExtensionWindow):
-            grant = self._window_target(user_id=user_id, role_id=role_id)
+            eff_uid = str(user_id or current_scope()[0] or "").strip()
+            grant = self._window_target(user_id=eff_uid, role_id=role_id)
             state = self._read_window_room(api, grant)
             if not state:
                 return None
@@ -310,6 +454,15 @@ class RoomSyncBridgeMixin:
                     if style or envelope["window"] or envelope["wardrobe"] or envelope["travel_frame"] or st.get("revision"):
                         norm = normalize_room_sync_payload(envelope, default_origin="private_companion")
                         if norm is not None:
+                            if type(st.get("revision")) is int and st["revision"] > 0:
+                                self._record_room_sync_receipt(
+                                    role_id=self.resolve_map_role_id(str(st.get("role_id") or role_id or "")),
+                                    user_id=str(ids.get("user_id") or user_id or ""),
+                                    revision=st["revision"],
+                                    house_style=style,
+                                    direction="pull",
+                                    source_plugin=str(st.get("source_plugin") or ""),
+                                )
                             return norm
             except Exception as exc:
                 diagnostics.logger.debug("sync_room_state('get') skipped: %s", type(exc).__name__)
@@ -376,14 +529,18 @@ class RoomSyncBridgeMixin:
         norm_style = normalize_house_style(house_style)
         dir_norm = "pull" if str(direction or "").strip().lower() == "pull" else "push"
         if isinstance(api, ExtensionWindow):
-            grant = self._window_target(user_id=user_id, role_id=role_id)
+            eff_uid = str(user_id or current_scope()[0] or "").strip()
+            grant = self._window_target(user_id=eff_uid, role_id=role_id)
             if dir_norm == "push":
                 return self._update_window_style(api, grant, norm_style, expected_revision)
             state = self._read_window_room(api, grant)
             style = normalize_house_style(state.get("house_style")) if state else ""
+            rev = state.get("revision") if state and type(state.get("revision")) is int else 0
+            confirmed = bool(style and rev > 0)
             return {
                 "schema": ROOM_SYNC_SCHEMA,
-                "synced": bool(style),
+                "synced": confirmed,
+                "confirmed": confirmed,
                 "direction": "pull",
                 "house_style": style,
                 "revision": state.get("revision") if state else None,
@@ -397,8 +554,10 @@ class RoomSyncBridgeMixin:
 
         caps = self._peer(api)
         ids: dict[str, str] = {"user_id": uid} if uid else {}
-        if self._resolved_role_id:
-            ids["role_id"] = self._resolved_role_id
+        eff_rid = str(role_id or "").strip() or self._resolved_role_id
+        if eff_rid:
+            ids["role_id"] = self.resolve_host_role_id(eff_rid)
+        map_rid = self.resolve_map_role_id(eff_rid) if eff_rid else ""
 
         sync_prim = caps.get("sync_room_state") if caps is not None else None
         if dir_norm == "pull":
@@ -412,10 +571,22 @@ class RoomSyncBridgeMixin:
                 if isinstance(raw_res, Mapping) and raw_res.get("ok") is not False:
                     st = raw_res.get("state") if isinstance(raw_res.get("state"), Mapping) else raw_res
                     pulled = normalize_house_style(st.get("house_style") or st.get("houseStyle"))
+                    rev = st.get("revision") if type(st.get("revision")) is int else 0
                     if pulled:
+                        if rev > 0:
+                            self._record_room_sync_receipt(
+                                role_id=map_rid,
+                                user_id=uid,
+                                revision=rev,
+                                house_style=pulled,
+                                direction="pull",
+                                source_plugin=str(st.get("source_plugin") or ""),
+                            )
                         return {
                             "schema": ROOM_SYNC_SCHEMA,
-                            "synced": True,
+                            "synced": bool(rev > 0),
+                            "confirmed": bool(rev > 0),
+                            "revision": rev,
                             "direction": "pull",
                             "house_style": pulled,
                             "preset": HOUSE_STYLE_PRESETS.get(pulled, {}),
@@ -478,9 +649,22 @@ class RoomSyncBridgeMixin:
                             if isinstance(res, Mapping)
                             else "host_rejected",
                         }
+                    st_res = res.get("state") if isinstance(res, Mapping) and isinstance(res.get("state"), Mapping) else (res if isinstance(res, Mapping) else {})
+                    rev_res = st_res.get("revision") if isinstance(st_res, Mapping) and type(st_res.get("revision")) is int else 0
+                    if rev_res > 0:
+                        self._record_room_sync_receipt(
+                            role_id=map_rid,
+                            user_id=uid,
+                            revision=rev_res,
+                            house_style=norm_style,
+                            direction="push",
+                            source_plugin=PLUGIN_ID,
+                        )
                     return {
                         "schema": ROOM_SYNC_SCHEMA,
-                        "synced": True,
+                        "synced": bool(rev_res > 0),
+                        "confirmed": bool(rev_res > 0),
+                        "revision": rev_res,
                         "direction": "push",
                         "house_style": norm_style,
                         "host_result": dict(res) if isinstance(res, Mapping) else {"ok": True},

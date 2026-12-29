@@ -30,6 +30,7 @@ from .http_core import (
     RouterContext,
     binary,
     body_call,
+    effective_request_scope,
     empty,
     err,
     file_result,
@@ -96,7 +97,7 @@ for _key, (_method, _prefix) in _BODY_CALLS.items():
 
 
 def _scope(req: NeutralRequest) -> str:
-    return "private" if req.qs("scope", "private").lower() == "private" else "group"
+    return effective_request_scope(req)
 
 
 def _user_id(req: NeutralRequest) -> str | None:
@@ -125,7 +126,7 @@ async def events_poll(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         limit = int(req.q("limit") or 64)
     except (TypeError, ValueError):
         limit = 64
-    scope = str(req.q("scope") or "private").strip().lower()
+    scope = effective_request_scope(req)
     try:
         return ok(await asyncio.to_thread(
             ctx.service.poll_sse_events, since_seq=since_seq, scope=scope, limit=limit,
@@ -654,7 +655,7 @@ async def settings_search_catalog(ctx: RouterContext, req: NeutralRequest) -> Ht
 async def companion_sync(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     """Manual trigger from linkage diagnostics popover to hot-sync avatar, schedule, weather & permissions."""
     if _scope(req) != "private":
-        return err("群聊视图不支持同步私聊联动状态。", 403)
+        return err("群聊视图不支持同步私聊联动状态。", 403, strict=True)
     cb = getattr(ctx, "companion_bridge", None)
     heal_res: dict[str, Any] = {"ok": False, "changed": False, "reason": "standalone"}
     if cb is not None and callable(getattr(cb, "reconcile_permissions_change_async", None)):
@@ -663,6 +664,9 @@ async def companion_sync(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
         except Exception as exc:
             diagnostics.logger.warning("Manual companion sync failed: %s", type(exc).__name__)
             return err("联动同步暂时不可用，请稍后重试。", 500)
+    clear_wx = getattr(ctx.service, "clear_host_weather_cache", None)
+    if callable(clear_wx):
+        clear_wx()
     state = await ctx.service.get_state(
         role_id=req.q("role_id") or None,
         world_id=req.q("world_id") or None,
@@ -676,10 +680,86 @@ async def companion_sync(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             "bridge_tier": state.get("bridge_tier", "standalone"),
             "linkage_status": state.get("linkage_status", "standalone"),
             "linkage_diagnostics": state.get("linkage_diagnostics"),
+            "weather_diagnostics": state.get("weather_diagnostics"),
+            "scene_snapshot": state.get("scene_snapshot"),
             "companion_permissions": state.get("companion_permissions"),
             "avatar": state.get("avatar"),
         }
     )
+
+
+@route_handler("weather_status")
+async def weather_status(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    """Return current weather source & plain-Chinese sync diagnostics."""
+    try:
+        diag = await asyncio.to_thread(
+            ctx.service.get_weather_sync_diagnostics,
+            role_id=req.q("role_id") or None,
+            world_id=req.q("world_id") or None,
+            scope=_scope(req),
+            user_id=_user_id(req),
+        )
+        return ok({"ok": True, "weather_diagnostics": diag, **diag})
+    except Exception as exc:
+        return internal_error("route:weather_status", exc, "读取天气同步状态失败，请稍后重试。")
+
+
+@route_handler("weather_sync")
+async def weather_sync(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    """Force-refresh bidirectional weather sync & optionally switch weather_sync_mode."""
+    if effective_request_scope(req) != "private":
+        return err("群聊模式下禁止手动同步与调整天气。", 403, strict=True)
+    try:
+        payload = await req.json()
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    if effective_request_scope(req, payload=payload) != "private":
+        return err("群聊模式下禁止手动同步与调整天气。", 403, strict=True)
+
+    cb = getattr(ctx, "companion_bridge", None)
+    if cb is not None:
+        inv_fn = getattr(cb, "invalidate_snapshot_cache", None)
+        if callable(inv_fn):
+            inv_fn()
+    try:
+        if getattr(ctx.service, "_main_event_loop", None) is None:
+            ctx.service.set_main_event_loop(asyncio.get_running_loop())
+        eff_uid = str(payload.get("user_id") or _user_id(req) or "").strip() or None
+        res = await ctx.service.sync_weather_now(
+            role_id=payload.get("role_id") or req.q("role_id") or None,
+            world_id=payload.get("world_id") or req.q("world_id") or None,
+            scope="private",
+            mode=payload.get("mode") if "mode" in payload else payload.get("weather_sync_mode"),
+            force_open_meteo=bool(payload.get("force_open_meteo", False)),
+            user_id=eff_uid,
+        )
+        # Also refresh Map -> Companion external state slot so both sides carry latest weather facts
+        if cb is not None:
+            snap_obj = res.get("scene_snapshot") if isinstance(res, dict) else None
+            target_rid = str(
+                payload.get("role_id")
+                or req.q("role_id")
+                or (snap_obj.get("role_id") if isinstance(snap_obj, dict) else "")
+                or ""
+            ).strip()
+            async_sync = getattr(cb, "sync_cep_v2_external_state_async", None)
+            sync_fn = getattr(cb, "sync_cep_v2_external_state", None)
+            try:
+                if callable(async_sync):
+                    await async_sync(scope="private", role_id=target_rid, user_id=eff_uid or "")
+                elif callable(sync_fn):
+                    await asyncio.to_thread(sync_fn, scope="private", role_id=target_rid, user_id=eff_uid or "")
+            except Exception:
+                pass
+        return ok(res)
+    except PermissionError as exc:
+        return err(sanitize_user_error(exc, fallback="仅私聊窗口可以同步天气。"), 403, strict=True)
+    except ValueError as exc:
+        return err(sanitize_user_error(exc), 400)
+    except Exception as exc:
+        return internal_error("route:weather_sync", exc, "手动同步天气失败，请稍后重试。")
 
 
 @route_handler("companion_linkage_preset")
@@ -777,7 +857,7 @@ async def memory_atlas_jump(ctx: RouterContext, req: NeutralRequest) -> HttpResu
             "tab": str(payload.get("tab") or "vector").strip()[:24] or "vector",
             "dim": str(payload.get("dim") or "3d").strip()[:16] or "3d",
             "ttl_seconds": ttl_val,
-            "scope": str(payload.get("scope") or _scope(req) or "private").strip().lower(),
+            "scope": effective_request_scope(req, payload=payload),
             "user_id": _user_id(req) or "",
         }
         if callable(jump_fn):
@@ -809,7 +889,13 @@ async def memory_atlas_jump(ctx: RouterContext, req: NeutralRequest) -> HttpResu
 
 @route_handler("worlds")
 async def worlds(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    return ok(await asyncio.to_thread(ctx.service.list_worlds, role_id=req.q("role_id") or None))
+    return ok(
+        await asyncio.to_thread(
+            ctx.service.list_worlds,
+            role_id=req.q("role_id") or None,
+            scope=effective_request_scope(req),
+        )
+    )
 
 
 # --------------------------------------------------------------- Photos & memories
@@ -817,7 +903,7 @@ async def worlds(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 async def photos_delete(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
-        if _scope(req) != "private" or payload.get("scope", "private") != "private":
+        if effective_request_scope(req, payload=payload) != "private":
             return err("仅限私聊窗口操作。", 403)
         pin_id = str(payload.get("pin_id") or payload.get("photo_id") or "").strip()
         res = await asyncio.to_thread(
@@ -855,7 +941,7 @@ async def memories_delete(ctx: RouterContext, req: NeutralRequest) -> HttpResult
 async def memories_delete_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
-        if _scope(req) != "private" or payload.get("scope", "private") != "private":
+        if effective_request_scope(req, payload=payload) != "private":
             return err("仅限私聊窗口操作。", 403)
         memory_id = str(payload.get("memory_id") or payload.get("id") or "").strip()
         res = await asyncio.to_thread(
@@ -891,7 +977,7 @@ async def skills_tools(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 
 @route_handler("itinerary_get")
 async def itinerary_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    if req.qs("scope", "private") != "private":
+    if effective_request_scope(req) != "private":
         return err("请在私人窗口查看行程。", 403, strict=True)
     try:
         result = ok(
@@ -1607,6 +1693,8 @@ async def packs_import(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             spool_dir = getattr(ctx.service.expansion_hub, "downloads_dir", None)
             upload = await req.multipart(("file", "pack"), MAX_IMPORT_ZIP_BYTES, spool_dir=spool_dir)
             spool_path = upload.spool_path
+            if effective_request_scope(req, fields=upload.fields) != "private":
+                return err("群聊模式下禁止导入拓展包。", 403, strict=True)
             if upload.too_large:
                 return err("拓展包压缩文件超过 512 MiB 上限或表单过大", 413)
             if not upload.found or (spool_path is None and not upload.data):
@@ -1638,6 +1726,8 @@ async def packs_import(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
             expected_sha256=expected_sha,
         )
         return ok(res)
+    except PermissionError as exc:
+        return err(sanitize_user_error(exc, "群聊模式下禁止导入拓展包。"), 403, strict=True)
     except ValueError as exc:
         return err(str(exc), 400)
     except Exception:
@@ -1698,6 +1788,17 @@ async def packs_file_get(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
 # --------------------------------------------------------------- Quick Tunnel
 @route_handler("tunnel_status")
 async def tunnel_status(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
+    if effective_request_scope(req) != "private":
+        return ok(
+            {
+                "enabled": False,
+                "binary_available": False,
+                "running": False,
+                "local_url": "",
+                "public_url": "",
+                "last_error": "",
+            }
+        )
     return ok(ctx.tunnel_manager.status())
 
 

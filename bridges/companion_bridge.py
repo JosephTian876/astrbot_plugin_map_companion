@@ -15,12 +15,18 @@ every public and legacy symbol for 100% backward compatibility:
 from __future__ import annotations
 
 import asyncio
-import sys
+import inspect
+import json
+import math
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from . import diagnostics
+try:
+    from ..core.services.role_scope import current_memory_target, current_scope
+except ImportError:
+    from core.services.role_scope import current_memory_target, current_scope
 from .companion_parts.cep_v2_adapter import CepV2AdapterMixin
 from .companion_parts.helpers import (  # noqa: F401
     CEP_ACTIVITY_SCHEMA,
@@ -73,6 +79,218 @@ from .companion_parts.media_bridge import (  # noqa: F401
 )
 from .companion_parts.room_sync_bridge import RoomSyncBridgeMixin
 from .companion_parts.snapshot_mapper import SnapshotMapperMixin
+
+
+class _CepV2DecisionPortAdapter:
+    """Pure CEP v2 ``decision.infer`` adapter implementing the LayaDecisionPort interface.
+
+    Zero ``sys.modules`` / ``controller`` reflection: routes strictly through the
+    host's authorized CEP v2 ``decision_infer`` capability.
+    """
+
+    def __init__(self, bridge: "CompanionBridge") -> None:
+        self._bridge = bridge
+
+    @staticmethod
+    def _is_group_scope() -> bool:
+        mem_t = current_memory_target() or {}
+        return str(mem_t.get("scope") or "").strip().lower() == "group"
+
+    def _target_identity(self) -> tuple[str, str]:
+        scoped_uid, scoped_role = current_scope()
+        mem_t = current_memory_target() or {}
+        mem_uid = "" if str(mem_t.get("scope") or "").strip().lower() == "group" else str(mem_t.get("user_id") or "").strip()
+        rid = str(scoped_role or getattr(self._bridge, "_resolved_role_id", "") or "").strip()
+        if not rid:
+            try:
+                rid = str(self._bridge.service._primary_role_id() or "").strip()
+            except Exception:
+                rid = ""
+        # Never fall back to shared mutable `_resolved_user_id` so multi-user unbound calls
+        # fail closed on `ambiguous_target` instead of impersonating another user.
+        uid = str(scoped_uid or mem_uid or "").strip()
+        return rid, uid
+
+    def is_ready(self) -> bool:
+        if self._is_group_scope():
+            return False
+        api = self._bridge._available_api()
+        if api is None:
+            return False
+        if isinstance(api, ExtensionWindow):
+            rid, uid = self._target_identity()
+            grant = self._bridge._window_target(role_id=rid, user_id=uid)
+            return bool(grant and "decision.infer" in grant.get("capabilities", ()) and hasattr(api, "decision_infer"))
+        caps = self._bridge._peer(api)
+        return bool(caps is not None and caps.get("decision_infer") is not None)
+
+    @property
+    def supports_multimodal(self) -> bool:
+        return self.is_ready()
+
+    async def _invoke_infer(self, request_payload: Mapping[str, Any]) -> dict[str, Any] | None:
+        if self._is_group_scope():
+            return None
+        api = self._bridge._available_api()
+        if api is None:
+            return None
+        fn = getattr(api, "decision_infer", None)
+        if not callable(fn):
+            return None
+        call_kwargs: dict[str, Any] = {"request": dict(request_payload)}
+        rid, uid = self._target_identity()
+        if isinstance(api, ExtensionWindow):
+            if rid:
+                call_kwargs["role_id"] = rid
+            if uid:
+                call_kwargs["user_id"] = uid
+        else:
+            try:
+                params = inspect.signature(fn).parameters
+                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if rid and (accepts_var_kw or "role_id" in params):
+                    call_kwargs["role_id"] = rid
+                if uid and (accepts_var_kw or "user_id" in params):
+                    call_kwargs["user_id"] = uid
+            except (TypeError, ValueError):
+                pass
+        try:
+            if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
+                res = await fn(**call_kwargs)
+            else:
+                res = await asyncio.to_thread(fn, **call_kwargs)
+                if inspect.isawaitable(res):
+                    res = await res
+            return dict(res) if isinstance(res, Mapping) else None
+        except Exception as exc:
+            diagnostics.logger.debug("CEP v2 decision_infer call failed: %s", type(exc).__name__)
+            return None
+
+    async def ask_boolean(
+        self,
+        question_name: str,
+        instructions: str = "",
+        state: Any = None,
+        *,
+        true_criteria: str = "",
+        false_criteria: str = "",
+        logical_source: str = "map_companion.decision",
+        timeout_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        # Support legacy 2-arg call (instructions, state) as well as Laya 3-arg (question_name, instructions, state)
+        if state is None and not instructions and question_name:
+            q_name, q_inst, q_state = "answer", question_name, {}
+        elif state is None and isinstance(instructions, Mapping):
+            q_name, q_inst, q_state = "answer", question_name, instructions
+        else:
+            q_name = str(question_name or "answer").strip() or "answer"
+            q_inst = str(instructions or "")
+            q_state = state
+        state_str = q_state if isinstance(q_state, str) else json.dumps(q_state or {}, ensure_ascii=False, separators=(",", ":"), default=str)
+        criteria: dict[str, str] = {}
+        if true_criteria:
+            criteria["true"] = str(true_criteria)
+        if false_criteria:
+            criteria["false"] = str(false_criteria)
+        req: dict[str, Any] = {
+            "head_id": str(logical_source or "map_companion.decision")[:64],
+            "system_prompt": q_inst[:1200],
+            "prompt": state_str[:3000],
+            "json_schema": {
+                "type": "object",
+                "properties": {
+                    q_name: {
+                        "type": "boolean",
+                        "description": q_inst[:400],
+                        **({"criteria": criteria} if criteria else {}),
+                    }
+                },
+            },
+            "timeout_seconds": max(1.0, min(30.0, float(timeout_seconds or 5.0))),
+            "purpose": str(logical_source or "extension_decision")[:64],
+        }
+        res = await self._invoke_infer(req)
+        if not res:
+            return {"status": "error"}
+        parsed = res.get("parsed_json") if res.get("ok") else res.get("answers")
+        if not isinstance(parsed, Mapping) and res.get("status") == "ok" and isinstance(res.get("answers"), Mapping):
+            parsed = res.get("answers")
+        if isinstance(parsed, Mapping):
+            val = parsed.get(q_name, parsed.get("answer"))
+            if isinstance(val, bool):
+                return {"status": "ok", "answer": val}
+            if isinstance(val, Mapping):
+                if isinstance(val.get("value"), bool):
+                    return {"status": "ok", "answer": bool(val["value"])}
+                if isinstance(val.get("answer"), bool):
+                    return {"status": "ok", "answer": bool(val["answer"])}
+                for prob_key in ("noul", "probability"):
+                    if val.get(prob_key) is not None:
+                        try:
+                            prob = float(val[prob_key])
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isfinite(prob):
+                            return {"status": "ok", "answer": prob >= 0.5}
+        return {"status": "error"}
+
+    async def classify_questions(
+        self,
+        state: Any,
+        questions: Mapping[str, Any],
+        *,
+        images: Sequence[Any] | None = None,
+        logical_source: str = "map_companion.decision",
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        props: dict[str, Any] = {}
+        for qid, spec in (questions or {}).items():
+            if isinstance(spec, Mapping):
+                prop: dict[str, Any] = {
+                    "type": str(spec.get("type") or "choice"),
+                    "description": str(spec.get("instructions") or spec.get("description") or qid)[:400],
+                }
+                if isinstance(spec.get("criteria"), Mapping):
+                    prop["criteria"] = {str(k): str(v) for k, v in spec["criteria"].items()}
+                props[str(qid)] = prop
+            else:
+                props[str(qid)] = {
+                    "type": "choice",
+                    "description": str(getattr(spec, "instructions", qid))[:400],
+                    **(
+                        {"criteria": {str(k): str(v) for k, v in getattr(spec, "criteria").items()}}
+                        if isinstance(getattr(spec, "criteria", None), Mapping)
+                        else {}
+                    ),
+                }
+        state_str = state if isinstance(state, str) else json.dumps(state or {}, ensure_ascii=False, separators=(",", ":"), default=str)
+        req: dict[str, Any] = {
+            "head_id": str(logical_source or "map_companion.decision")[:64],
+            "prompt": state_str[:3000],
+            "json_schema": {"type": "object", "properties": props},
+            "images": list(images) if images else [],
+            "timeout_seconds": max(1.0, min(30.0, float(timeout_seconds or 10.0))),
+            "purpose": str(logical_source or "extension_decision")[:64],
+        }
+        res = await self._invoke_infer(req)
+        if not res:
+            return {"status": "error", "answers": {}}
+        if res.get("ok") and isinstance(res.get("parsed_json"), Mapping):
+            return {"status": "ok", "answers": dict(res["parsed_json"])}
+        if res.get("status") == "ok" and isinstance(res.get("answers"), Mapping):
+            return {"status": "ok", "answers": dict(res["answers"])}
+        return {"status": "error", "answers": {}}
+
+    async def ask(
+        self,
+        questions: Mapping[str, Any],
+        state: Any = None,
+        *,
+        images: Sequence[Any] | None = None,
+    ) -> dict[str, Any]:
+        res = await self.classify_questions(state, questions, images=images)
+        answers = res.get("answers")
+        return dict(answers) if isinstance(answers, Mapping) else {}
 
 
 def discover_private_companion_api(context: Any | None = None) -> Any | None:
@@ -154,12 +372,15 @@ class CompanionBridge(
         self._reader: RoleReader | None = None
         self._connection_lock = threading.RLock()
         self._cache_lock = threading.RLock()
-        self._window_keys: dict[str, tuple[Any, ...]] = {}
+        self._window_keys: dict[tuple[str, str], tuple[Any, ...]] = {}
         self._state_leases: dict[str, tuple[str, float, str]] = {}
         self._activity_summaries: dict[str, tuple[str, list[dict[str, Any]]]] = {}
-        self._globe_telemetry_cache: dict[tuple[str, str], tuple[float, int, dict[str, Any]]] = {}
+        self._room_sync_receipts: dict[tuple[str, str], dict[str, Any]] = {}
+        self._reconciled_role_alias_pairs: set[tuple[str, str]] = set()
+        self._globe_telemetry_cache: dict[tuple[str, str | None, str], tuple[float, int, dict[str, Any]]] = {}
         self._globe_telemetry_ttl_s: float = 20.0
-        self._globe_refresh_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
+        self._globe_refresh_tasks: dict[tuple[str, str | None, str], asyncio.Task[Any]] = {}
+        self._cep_bg_tasks: set[asyncio.Task[Any]] = set()
         self._last_granted_capabilities: frozenset[str] = frozenset()
         self._last_permission_version: str = ""
         self._avatar_synced_grant_version: str = ""
@@ -225,6 +446,10 @@ class CompanionBridge(
             self._mood_cache.clear()
             self._role_profile_cache = None
             self._globe_telemetry_cache.clear()
+            self._room_sync_receipts.clear()
+        clear_wx = getattr(self.service, "clear_host_weather_cache", None)
+        if callable(clear_wx):
+            clear_wx()
 
     def bind_role_id_mapping(self, pc_role_id: str, map_role_id: str = "") -> tuple[str, str]:
         """Maintain a stable bidirectional mapping ``canonical PC role_id <-> map world role_id``."""
@@ -242,14 +467,23 @@ class CompanionBridge(
         self._pc_to_map_role_id[pc_rid] = map_rid
         self._map_to_pc_role_id[map_rid] = pc_rid
         if pc_rid != map_rid:
-            remember = getattr(self.service, "_remember_role_alias", None)
-            if callable(remember):
-                try:
-                    # Only persist alias when pc_rid does not own its own dedicated world
-                    if not self.service.storage.list_worlds(pc_rid):
-                        remember(pc_rid, map_rid)
-                except Exception as exc:
-                    diagnostics.logger.debug("Persisting role_id alias %s -> %s skipped: %s", pc_rid, map_rid, type(exc).__name__)
+            pair = (pc_rid, map_rid)
+            reconciled_pairs = getattr(self, "_reconciled_role_alias_pairs", None)
+            already_done = isinstance(reconciled_pairs, set) and pair in reconciled_pairs
+            if not already_done:
+                remember = getattr(self.service, "_remember_role_alias", None)
+                if callable(remember):
+                    try:
+                        # Only persist alias when pc_rid does not own its own dedicated world
+                        if not self.service.storage.list_worlds(pc_rid):
+                            remember(pc_rid, map_rid)
+                            reconcile_fn = getattr(self.service.storage, "reconcile_aliased_role_footprints", None)
+                            if callable(reconcile_fn):
+                                reconcile_fn(pc_rid, map_rid)
+                        if isinstance(reconciled_pairs, set):
+                            reconciled_pairs.add(pair)
+                    except Exception as exc:
+                        diagnostics.logger.debug("Persisting role_id alias %s -> %s skipped: %s", pc_rid, map_rid, type(exc).__name__)
         if not self._resolved_role_id or self._resolved_role_id == map_rid:
             self._resolved_role_id = pc_rid
         return pc_rid, map_rid
@@ -333,19 +567,66 @@ class CompanionBridge(
             return None
         grant = api.target(role_id=role_id, user_id=user_id)
         key = tuple(grant.get(k) for k in ("authorization_version", "account_id", "role_id", "window_id"))
-        slot = grant.get("role_id") or role_id or ""
+        slot_role = str(grant.get("role_id") or role_id or "").strip()
+        slot_user = str(grant.get("user_id") or user_id or "").strip()
+        slot = (slot_role, slot_user)
         changed_window = False
         with self._cache_lock:
-            if self._window_keys.get(slot) != key:
-                self._window_keys[slot] = key
-                self._resolved_user_id = ""
-                self._resolved_role_id = ""
-                self._state_leases.clear()
-                self._activity_summaries.clear()
-                self._last_reconcile_mono = 0.0
-                changed_window = True
+            if not grant["ok"] and not slot_user:
+                # Never evict valid per-user slots merely because an unscoped call hit ambiguous_target.
+                if str(grant.get("reason") or "") != "ambiguous_target":
+                    doomed_slots = [
+                        s for s in list(self._window_keys)
+                        if (not slot_role) or s[0] == slot_role
+                    ]
+                    for s in doomed_slots:
+                        old_k = self._window_keys.pop(s, None)
+                        old_wid = old_k[3] if isinstance(old_k, tuple) and len(old_k) >= 4 else None
+                        if old_wid:
+                            self._state_leases.pop(old_wid, None)
+                            self._activity_summaries.pop(old_wid, None)
+                        s_role, s_user = s
+                        m_rid = self.resolve_map_role_id(s_role) if s_role else ""
+                        for r_key in list(self._room_sync_receipts):
+                            if r_key[0] == s_user and (not s_role or r_key[1] in (m_rid, s_role)):
+                                self._room_sync_receipts.pop(r_key, None)
+                        for g_key in list(self._globe_telemetry_cache):
+                            if len(g_key) >= 3 and g_key[2] == s_user:
+                                self._globe_telemetry_cache.pop(g_key, None)
+                        changed_window = True
+                    if doomed_slots:
+                        self._resolved_user_id = ""
+                        self._resolved_role_id = ""
+                        self._last_reconcile_mono = 0.0
+            else:
+                prev_key = self._window_keys.get(slot)
+                if prev_key != key:
+                    self._window_keys[slot] = key
+                    prev_wid = prev_key[3] if isinstance(prev_key, tuple) and len(prev_key) >= 4 else None
+                    if prev_wid:
+                        self._state_leases.pop(prev_wid, None)
+                        self._activity_summaries.pop(prev_wid, None)
+                    if prev_key is not None or not grant["ok"]:
+                        if (
+                            not grant["ok"]
+                            or (
+                                self._resolved_role_id == slot_role
+                                and (not self._resolved_user_id or self._resolved_user_id == slot_user)
+                            )
+                        ):
+                            self._resolved_user_id = ""
+                            self._resolved_role_id = ""
+                        map_rid = self.resolve_map_role_id(slot_role) if slot_role else ""
+                        for r_key in list(self._room_sync_receipts):
+                            if r_key[0] == slot_user and (not slot_role or r_key[1] in (map_rid, slot_role)):
+                                self._room_sync_receipts.pop(r_key, None)
+                        for g_key in list(self._globe_telemetry_cache):
+                            if len(g_key) >= 3 and g_key[2] == slot_user and (not map_rid or g_key[1] in (map_rid, slot_role, None, "")):
+                                self._globe_telemetry_cache.pop(g_key, None)
+                        self._last_reconcile_mono = 0.0
+                        changed_window = True
         if changed_window:
-            self.clear_caches()
+            self.invalidate_snapshot_cache()
             invalidator = getattr(self.service, "_memory_cache_invalidator", None)
             if callable(invalidator):
                 invalidator()
@@ -532,50 +813,9 @@ class CompanionBridge(
         return out
 
     def get_laya_decision_port(self) -> Any | None:
-        """Resolve an optional cross-plugin ``LayaDecisionPort`` without hard imports."""
-        ctx = self._astrbot_context
-        if ctx is not None:
-            port = getattr(ctx, "_companion_v2_laya_decision_port", None)
-            if port is not None:
-                return port
-        api = self._host_api
-        if api is not None:
-            raw_api = getattr(api, "_api", api)
-            for candidate in (api, raw_api):
-                for attr in ("laya_decision_port", "decision_port", "decision_service"):
-                    port = getattr(candidate, attr, None)
-                    if port is not None:
-                        return port
-                controller = getattr(candidate, "controller", None)
-                if controller is not None:
-                    for attr in (
-                        "laya_decision_port",
-                        "decision_port",
-                        "decision_service",
-                        "decision",
-                        "laya_decision_resolver",
-                    ):
-                        port = getattr(controller, attr, None)
-                        if port is not None:
-                            return port
-        port_mod = sys.modules.get("companion_v2.decision.port")
-        if port_mod is not None:
-            getter = getattr(port_mod, "get_registered_laya_decision_port", None)
-            if callable(getter):
-                try:
-                    port = getter(ctx) if ctx is not None else getter()
-                    if port is not None:
-                        return port
-                except TypeError:
-                    try:
-                        port = getter()
-                        if port is not None:
-                            return port
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
-        return None
+        """Return a pure CEP v2 ``decision.infer`` adapter when host exposes ``decision_infer``."""
+        adapter = _CepV2DecisionPortAdapter(self)
+        return adapter if adapter.is_ready() else None
 
     # ---------------------------------------------------- Hook 1: Sync Status
     def companion_v2_status(self) -> dict[str, Any]:

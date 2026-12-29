@@ -11,6 +11,10 @@ from typing import Any
 from uuid import uuid4
 
 from .. import diagnostics
+try:
+    from ...core.services.role_scope import current_memory_target, current_scope
+except ImportError:
+    from core.services.role_scope import current_memory_target, current_scope
 from .helpers import (
     PLUGIN_ID,
     ROOM_SYNC_SCHEMA,
@@ -82,10 +86,14 @@ class LegacyCompatMixin:
 
             def _default_user_id() -> str:
                 mem_t = current_memory_target() or {}
-                if mem_t.get("scope") != "group":
-                    uid = str(mem_t.get("user_id") or "").strip()
-                    if uid:
-                        return uid
+                if mem_t.get("scope") == "group":
+                    return ""
+                uid = str(mem_t.get("user_id") or "").strip()
+                if uid:
+                    return uid
+                scoped_uid, _ = current_scope()
+                if scoped_uid:
+                    return str(scoped_uid).strip()
                 raw_owners = self.service.config.get("owner_user_ids")
                 if isinstance(raw_owners, (list, tuple)):
                     clean_owners = [str(u or "").strip() for u in raw_owners if str(u or "").strip()]
@@ -339,12 +347,54 @@ class LegacyCompatMixin:
         if mount is not None and _close_mount:
             mount.close()
 
+        # Advance host generation FIRST so any in-flight refresh or listener immediately
+        # sees the disconnect and cannot re-populate cleared caches.
+        self._host_generation += 1
+
+        def _cancel_task_safe(task_obj: Any) -> None:
+            try:
+                if task_obj is None or task_obj.done():
+                    return
+                t_loop = task_obj.get_loop() if callable(getattr(task_obj, "get_loop", None)) else None
+                try:
+                    cur_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    cur_loop = None
+                if (
+                    t_loop is not None
+                    and t_loop is not cur_loop
+                    and not t_loop.is_closed()
+                    and t_loop.is_running()
+                ):
+                    t_loop.call_soon_threadsafe(task_obj.cancel)
+                else:
+                    task_obj.cancel()
+            except Exception:
+                pass
+
+        globe_tasks_to_cancel: list[Any] = []
+        with self._cache_lock:
+            globe_tasks = getattr(self, "_globe_refresh_tasks", None)
+            if isinstance(globe_tasks, dict) and globe_tasks:
+                globe_tasks_to_cancel = list(globe_tasks.values())
+                globe_tasks.clear()
+        for t in globe_tasks_to_cancel:
+            _cancel_task_safe(t)
+
+        bg_tasks = getattr(self, "_cep_bg_tasks", None)
+        if isinstance(bg_tasks, set) and bg_tasks:
+            for t in list(bg_tasks):
+                _cancel_task_safe(t)
+            bg_tasks.clear()
+
         self.service.update_user_device_context(None, defer_io=_defer_device_io)
         self.clear_caches()
         with self._cache_lock:
             self._window_keys.clear()
             self._state_leases.clear()
             self._activity_summaries.clear()
+            self._room_sync_receipts.clear()
+            self._reconciled_role_alias_pairs.clear()
         with self._connection_lock:
             self._last_granted_capabilities = frozenset()
             self._last_permission_version = ""
@@ -360,7 +410,6 @@ class LegacyCompatMixin:
         api = self._host_api
         if isinstance(api, ExtensionWindow):
             self.service.attach_hooks(memory_target_fn=None)
-        self._host_generation += 1
         reg_id = self._registration_id
         cep_ctx_tok = self._cep_context_token
         cep_ev_tokens = list(self._cep_event_tokens)
@@ -682,8 +731,7 @@ class LegacyCompatMixin:
         scope = str(event.get("scope") or "private").strip().lower() or "private"
         action = str(event.get("action") or "").strip().lower()
         if isinstance(api, ExtensionWindow):
-            res = await asyncio.to_thread(
-                self.sync_cep_v2_external_state,
+            res = await self.sync_cep_v2_external_state_async(
                 role_id=str(event.get("role_id") or ""),
                 user_id=str(event.get("user_id") or ""),
                 scope=scope,

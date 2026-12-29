@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .. import diagnostics
+from ..extension_window import inspect_cep_request_scope
 from .helpers import (
     LOCATION_SCHEMA,
     PLUGIN_ID,
@@ -41,55 +42,16 @@ class LocationContextMixin:
         request: Any = None,
         *,
         scope: str | None = None,
+        role_id: str | None = None,
     ) -> tuple[str, str | None]:
-        """Extract ``(scope_kind, role_id)`` across CEP v1 kwargs, flat dicts, and V2 context objects."""
-        req: dict[str, Any] = dict(request) if isinstance(request, Mapping) else {}
-
-        def _unwrap_scope(val: Any) -> str:
-            if val is None:
-                return ""
-            inner = getattr(val, "value", val)
-            text = str(inner or "").strip().lower()
-            if not text:
-                return ""
-            if "group" in text:
-                return "group"
-            if "private" in text or "direct" in text or "friend" in text:
-                return "private"
-            return text
-
-        resolved_scope = _unwrap_scope(scope)
-        if not resolved_scope:
-            resolved_scope = _unwrap_scope(req.get("scope_kind")) or _unwrap_scope(req.get("scope"))
-        if not resolved_scope:
-            ctx_obj = req.get("context") if req else request
-            if ctx_obj is not None and not isinstance(ctx_obj, Mapping):
-                ctx_scope = getattr(ctx_obj, "scope", None)
-                resolved_scope = (
-                    _unwrap_scope(getattr(ctx_scope, "kind", None))
-                    or _unwrap_scope(ctx_scope)
-                    or _unwrap_scope(getattr(ctx_obj, "scope_kind", None))
-                )
-        if not resolved_scope:
-            ck = str(req.get("context_key") or "").strip().lower()
-            if ck.startswith("group:"):
-                resolved_scope = "group"
-        scope_kind = "group" if resolved_scope == "group" else "private"
-
-        role_id_str = str(req.get("role_id") or "").strip()
-        if not role_id_str:
-            ctx_obj = req.get("context") if req else request
-            if ctx_obj is not None and not isinstance(ctx_obj, Mapping):
-                rb = getattr(ctx_obj, "role_binding", None)
-                role_ref = getattr(rb, "role", None) if rb is not None else None
-                cand = (
-                    getattr(role_ref, "subject_id", None)
-                    or getattr(role_ref, "role_id", None)
-                    or getattr(role_ref, "id", None)
-                    or ""
-                )
-                role_id_str = str(cand or "").strip()
-        return scope_kind, (role_id_str or None)
+        """Extract ``(scope_kind, role_id)`` via the unified CEP scope inspector."""
+        extra: dict[str, Any] = {}
+        if scope is not None:
+            extra["scope"] = scope
+        if role_id is not None:
+            extra["role_id"] = role_id
+        info = inspect_cep_request_scope(request, extra=extra or None)
+        return info["scope_kind"], (info["role_id"] or None)
 
     @staticmethod
     def _filter_prompt_context_for_scope(prompt_ctx: Mapping[str, Any], *, is_group: bool) -> dict[str, Any]:
@@ -154,6 +116,8 @@ class LocationContextMixin:
         is_group = scope_kind == "group"
 
         _, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        if is_group:
+            presence, place, _ = self.service._sanitize_group_context(world, presence, place)
         snap = self.service._build_snapshot_sync(
             world=world,
             presence=presence,
@@ -222,7 +186,12 @@ class LocationContextMixin:
                 "journey_progress_label": str(snap.transit.get("journey_progress_label") or ""),
             }
 
-        all_places = self.service.storage.list_places(world.world_id)
+        vis_fn = getattr(self.service, "_visible_places", None)
+        all_places = (
+            vis_fn(world.world_id, is_group=is_group)
+            if callable(vis_fn)
+            else self.service.storage.list_places(world.world_id)
+        )
         discovered_ids = resolve_discovered_place_ids(
             all_places,
             existing_ids=world.discovered_place_ids,
@@ -243,20 +212,32 @@ class LocationContextMixin:
         )
 
         indoor_space = (
-            self.service.storage.get_indoor_space(place.indoor_space_id)
-            if place.indoor_space_id
-            else None
+            None
+            if is_group
+            else (
+                self.service.storage.get_indoor_space(place.indoor_space_id)
+                if place.indoor_space_id
+                else None
+            )
         )
         active_room = (
-            indoor_space.find_room(snap.room_id)
-            if indoor_space is not None and snap.room_id
-            else (indoor_space.rooms[0] if indoor_space is not None and indoor_space.rooms else None)
+            None
+            if is_group
+            else (
+                indoor_space.find_room(snap.room_id)
+                if indoor_space is not None and snap.room_id
+                else (indoor_space.rooms[0] if indoor_space is not None and indoor_space.rooms else None)
+            )
         )
         recent_change_getter = getattr(self.service, "get_recent_room_change", None)
         recent_room_change = (
-            str(recent_change_getter(world.role_id, world.world_id) or "")
-            if callable(recent_change_getter)
-            else ""
+            ""
+            if is_group
+            else (
+                str(recent_change_getter(world.role_id, world.world_id) or "")
+                if callable(recent_change_getter)
+                else ""
+            )
         )
 
         tz_mode = self.service._effective_timezone_mode()
@@ -411,7 +392,7 @@ class LocationContextMixin:
         # Quantize summary & prompt_ctx to remove minute-level HH:MM jitter while preserving rich spatial cues.
         raw_summary = str(state["summary"] or "")
         quantized_summary = re.sub(
-            r"\b\d{1,2}:\d{2}(?:\s*[（(][^）)]{1,16}[）)])?",
+            r"(?<!\d)\d{1,2}:\d{2}(?!\d)(?:\s*[（(][^）)]{1,16}[）)])?",
             light_bucket,
             raw_summary,
         )
@@ -516,9 +497,23 @@ class LocationContextMixin:
         self,
         *,
         scope_kind: str,
-        role_id: str,
+        role_id: str | None,
+        user_id: str | None = None,
         skip_host_reentry: bool = True,
     ) -> dict[str, Any]:
+        clean_uid = str(user_id or "").strip()
+        if clean_uid:
+            try:
+                from ...core.services.role_scope import bind_scope
+            except ImportError:
+                from core.services.role_scope import bind_scope  # type: ignore[no-redef]
+            with bind_scope(user_id=clean_uid, role_key=role_id or None):
+                return self._build_cep_globe_telemetry_projection(
+                    scope_kind=scope_kind,
+                    role_id=role_id,
+                    user_id="",
+                    skip_host_reentry=skip_host_reentry,
+                )
         is_group = scope_kind == "group"
         rid, world, presence, place = self.service.resolve_active_context(role_id=role_id)
         snap = self.service._build_snapshot_sync(
@@ -566,6 +561,27 @@ class LocationContextMixin:
             )
             else "view=map"
         )
+        raw_lat = getattr(snap, "latitude", None)
+        raw_lon = getattr(snap, "longitude", None)
+        if raw_lat is None or raw_lon is None:
+            if is_group and (place.kind or "").strip().lower() == "wishlist":
+                raw_def_city = getattr(world, "default_city", None)
+                raw_def_center = getattr(world, "default_center", None)
+                raw_lat = (
+                    raw_def_city.get("lat")
+                    if isinstance(raw_def_city, Mapping) and raw_def_city.get("lat") is not None
+                    else (raw_def_center.get("lat") if isinstance(raw_def_center, Mapping) else 0.0)
+                )
+                raw_lon = (
+                    raw_def_city.get("lng")
+                    if isinstance(raw_def_city, Mapping) and raw_def_city.get("lng") is not None
+                    else (raw_def_center.get("lng") if isinstance(raw_def_center, Mapping) else 0.0)
+                )
+            else:
+                raw_lat = getattr(place, "lat", 0.0)
+                raw_lon = getattr(place, "lng", 0.0)
+        p_lat = round(float(raw_lat or 0.0), 4)
+        p_lon = round(float(raw_lon or 0.0), 4)
         primary: dict[str, Any] = {
             "label": _truncate_chars(snap.place_name or snap.city or world.name, 48),
             "sub_label": sub_label,
@@ -573,8 +589,8 @@ class LocationContextMixin:
             "action_route": action_route,
             "city": _truncate_chars(snap.city or "", 48),
             "region": _truncate_chars(snap.region or snap.city or world.name, 48),
-            "lat": round(float(place.lat or 0.0), 4),
-            "lon": round(float(place.lng or 0.0), 4),
+            "lat": p_lat,
+            "lon": p_lon,
             "tz": str(snap.timezone or "UTC")[:48],
             "weather": w_label,
             "weather_code": w_code,
@@ -609,7 +625,11 @@ class LocationContextMixin:
                 or (u_city and snap.city and u_city.lower() == snap.city.lower())
             )
             if isinstance(u_lat, (int, float)) and isinstance(u_lng, (int, float)):
-                u_tz = str(arc.get("user_timezone") or "")
+                u_tz = str(
+                    arc.get("user_timezone")
+                    or (getattr(self.service, "config", None) or {}).get("user_home_timezone")
+                    or ""
+                ).strip()
                 u_time = str(get_local_time_info(u_tz).get("hhmm") or "") if u_tz else ""
                 companion_peer = {
                     "label": "你",
@@ -641,7 +661,15 @@ class LocationContextMixin:
         waypoints: list[dict[str, Any]] = []
         seen_wp: set[tuple[float, float]] = {(primary["lat"], primary["lon"])}
         try:
-            for p in self.service.storage.list_places(world.world_id):
+            vis_fn = getattr(self.service, "_visible_places", None)
+            cand_places = (
+                vis_fn(world.world_id, is_group=is_group)
+                if callable(vis_fn)
+                else self.service.storage.list_places(world.world_id)
+            )
+            for p in cand_places:
+                if is_group and (p.kind or "").strip().lower() == "wishlist":
+                    continue
                 plat = round(float(p.lat or 0.0), 4)
                 plon = round(float(p.lng or 0.0), 4)
                 if (plat == 0.0 and plon == 0.0) or (plat, plon) in seen_wp:
@@ -662,12 +690,41 @@ class LocationContextMixin:
             "waypoints": waypoints,
         }
 
-    def _schedule_globe_telemetry_refresh(self, scope_kind: str, role_id: str) -> None:
+    def _globe_cache_revision(self) -> tuple[int, int]:
+        rev_fn = getattr(self.service, "current_state_revision", None)
+        state_rev = int(rev_fn() if callable(rev_fn) else (getattr(self.service, "_state_revision", 0) or 0))
+        wx_rev = int(getattr(getattr(self.service, "weather_service", None), "revision", 0) or 0)
+        return (state_rev, wx_rev)
+
+    def _put_globe_cache(
+        self,
+        key: tuple[str, str | None, str],
+        ts: float,
+        rev: tuple[int, int],
+        proj: dict[str, Any],
+    ) -> None:
+        with self._cache_lock:
+            if key in self._globe_telemetry_cache:
+                self._globe_telemetry_cache.pop(key, None)
+            elif len(self._globe_telemetry_cache) >= 32:
+                oldest_key = next(iter(self._globe_telemetry_cache), None)
+                if oldest_key is not None:
+                    self._globe_telemetry_cache.pop(oldest_key, None)
+            self._globe_telemetry_cache[key] = (ts, rev, proj)
+
+    def _schedule_globe_telemetry_refresh(
+        self,
+        scope_kind: str,
+        role_id: str | None,
+        user_id: str = "",
+    ) -> None:
         """Refresh cached globe telemetry asynchronously off the 1.5s CEP hot path."""
-        key = (scope_kind, role_id)
-        existing = self._globe_refresh_tasks.get(key)
-        if existing is not None and not existing.done():
-            return
+        key = (scope_kind, role_id, user_id)
+        gen = self._host_generation
+        with self._cache_lock:
+            existing = self._globe_refresh_tasks.get(key)
+            if existing is not None and not existing.done():
+                return
 
         async def _refresh() -> None:
             try:
@@ -675,25 +732,34 @@ class LocationContextMixin:
                     self._build_cep_globe_telemetry_projection,
                     scope_kind=scope_kind,
                     role_id=role_id,
+                    user_id=user_id,
                     skip_host_reentry=True,
                 )
-                cur_rev = int(getattr(self.service, "_state_revision", 0) or 0)
-                self._globe_telemetry_cache[key] = (time.monotonic(), cur_rev, proj)
+                if self._host_generation != gen:
+                    return
+                cur_rev = self._globe_cache_revision()
+                self._put_globe_cache(key, time.monotonic(), cur_rev, proj)
             except Exception as exc:
                 diagnostics.logger.debug("Async globe telemetry cache refresh skipped: %s", type(exc).__name__)
             finally:
-                self._globe_refresh_tasks.pop(key, None)
+                cur_task = asyncio.current_task()
+                with self._cache_lock:
+                    if self._globe_refresh_tasks.get(key) is cur_task:
+                        self._globe_refresh_tasks.pop(key, None)
 
         loop = getattr(self.service, "_main_event_loop", None)
         try:
             running = asyncio.get_running_loop()
             task = running.create_task(_refresh())
-            self._globe_refresh_tasks[key] = task
+            with self._cache_lock:
+                self._globe_refresh_tasks[key] = task
         except RuntimeError:
             if loop is not None and not loop.is_closed() and loop.is_running():
 
                 def _spawn() -> None:
-                    if key not in self._globe_refresh_tasks:
+                    with self._cache_lock:
+                        if key in self._globe_refresh_tasks:
+                            return
                         self._globe_refresh_tasks[key] = loop.create_task(_refresh())
 
                 try:
@@ -706,12 +772,20 @@ class LocationContextMixin:
         request: Any = None,
         *,
         scope: str | None = None,
+        role_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Contract B: O(1) non-blocking telemetry projection for 3D Voxel Globe (0 host SQLite re-entry)."""
         if not self._is_enabled_fn():
             return None
-        scope_kind, role_id = self._extract_scope_and_role(request, scope=scope)
-        key = (scope_kind, role_id)
+        scope_kind, role_id = self._extract_scope_and_role(request, scope=scope, role_id=role_id)
+        if scope_kind == "private":
+            eff_uid = str(user_id or "").strip()
+            if not eff_uid and request is not None:
+                eff_uid = str(inspect_cep_request_scope(request).get("user_id") or "").strip()
+        else:
+            eff_uid = ""
+        key = (scope_kind, role_id, eff_uid)
         now = time.monotonic()
         main_loop = getattr(self.service, "_main_event_loop", None)
         has_live_loop = bool(main_loop is not None and not main_loop.is_closed() and main_loop.is_running())
@@ -721,21 +795,23 @@ class LocationContextMixin:
                 has_live_loop = True
             except RuntimeError:
                 has_live_loop = False
-        cur_rev = int(getattr(self.service, "_state_revision", 0) or 0)
-        cached = self._globe_telemetry_cache.get(key)
+        cur_rev = self._globe_cache_revision()
+        with self._cache_lock:
+            cached = self._globe_telemetry_cache.get(key)
         if has_live_loop and cached is not None:
             cached_at, cached_rev, payload = cached
             if (now - cached_at) > self._globe_telemetry_ttl_s or cached_rev != cur_rev:
-                self._schedule_globe_telemetry_refresh(scope_kind, role_id)
+                self._schedule_globe_telemetry_refresh(scope_kind, role_id, eff_uid)
             return copy.deepcopy(payload)
         # Cold miss (or sync unit test without running loop): build fast projection with skip_host_reentry=True
         proj = self._build_cep_globe_telemetry_projection(
             scope_kind=scope_kind,
             role_id=role_id,
+            user_id=eff_uid,
             skip_host_reentry=True,
         )
         if has_live_loop:
-            self._globe_telemetry_cache[key] = (now, cur_rev, proj)
+            self._put_globe_cache(key, now, cur_rev, proj)
         return copy.deepcopy(proj)
 
     @staticmethod
@@ -1018,21 +1094,32 @@ class LocationContextMixin:
         if self._should_suppress_visual_brief(request):
             return None
         scope_kind, role_id = self._extract_scope_and_role(request, scope=scope)
+        is_group = scope_kind == "group"
         _, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        if is_group:
+            presence, place, _ = self.service._sanitize_group_context(world, presence, place)
         snap = self.service._build_snapshot_sync(
             world=world, presence=presence, place=place, scope_kind=scope_kind
         )
         w_code = str(snap.weather.get("code") or "clear")
         w_cond = str(snap.weather.get("condition") or "晴朗")
         indoor_space = (
-            self.service.storage.get_indoor_space(place.indoor_space_id)
-            if place.indoor_space_id
-            else None
+            None
+            if is_group
+            else (
+                self.service.storage.get_indoor_space(place.indoor_space_id)
+                if place.indoor_space_id
+                else None
+            )
         )
         active_room = (
-            indoor_space.find_room(snap.room_id)
-            if indoor_space is not None and snap.room_id
-            else (indoor_space.rooms[0] if indoor_space is not None and indoor_space.rooms else None)
+            None
+            if is_group
+            else (
+                indoor_space.find_room(snap.room_id)
+                if indoor_space is not None and snap.room_id
+                else (indoor_space.rooms[0] if indoor_space is not None and indoor_space.rooms else None)
+            )
         )
         brief = build_scene_visual_brief_text(
             snap=snap,

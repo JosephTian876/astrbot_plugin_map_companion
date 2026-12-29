@@ -175,12 +175,6 @@ _MARKER_NAME_RE = re.compile(r"^[0-9a-f]{64}\.(?:png|jpg|webp|gif|bin)$")
 _UNSAFE_MARKUP_RE = re.compile(rb"<\s*(?:svg|html|script|!doctype|\?xml)\b", re.IGNORECASE)
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]{2,}")
-# lexicon-guard: allow(safety_nsfw_curated_model_guardrail)
-_NSFW_TAG_RE = re.compile(
-    r"(?:\b(?:nsfw|explicit|rating\s*:\s*(?:explicit|questionable)|nude|naked|nipples|pussy|penis|"
-    r"sex|hentai|ecchi|uncensored|lewd|topless|lingerie|erotic|r-?18)\b|色情|裸体|裸露|露点|无遮挡|涩图|成人向|情色)",
-    re.IGNORECASE,
-)
 
 
 def _normalize_prompt_mode(raw: Any) -> str:

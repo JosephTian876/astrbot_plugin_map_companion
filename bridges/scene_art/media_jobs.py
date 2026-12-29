@@ -515,7 +515,7 @@ class SceneArtMediaJobsMixin:
         port = None
         if not callable(ask_fn):
             resolver = getattr(self, "_resolve_laya_decision_port", None)
-            port = resolver() if callable(resolver) else None
+            port = await asyncio.to_thread(resolver) if callable(resolver) else None
             if port is None:
                 return True, "decision_unavailable"
 
@@ -606,14 +606,14 @@ class SceneArtMediaJobsMixin:
         # Fallback: companion_bridge / private_companion LayaDecisionPort bus
         if port is None:
             resolver = getattr(self, "_resolve_laya_decision_port", None)
-            port = resolver() if callable(resolver) else None
+            port = await asyncio.to_thread(resolver) if callable(resolver) else None
         if port is None:
             return True, "decision_fallback_allow"
 
         is_ready_fn = getattr(port, "is_ready", None)
         if callable(is_ready_fn):
             try:
-                if is_ready_fn() is False:
+                if await asyncio.to_thread(is_ready_fn) is False:
                     return True, "laya_port_not_ready"
             except Exception:
                 return True, "decision_fallback_allow"
@@ -721,6 +721,9 @@ class SceneArtMediaJobsMixin:
            daily limit (``scene_auto_generate_daily_limit``, 1..50, default 8) atomically persisted in SQLite
         6. Detached non-blocking submission via ``submit_art_job(..., wait_for_completion=False)``
         """
+        if str(scope or "private").strip().lower() != "private":
+            return {"ok": True, "triggered": False, "reason": "group_scope_disallowed"}
+
         auto_enabled = self.service.config.get("scene_auto_generate")
         if auto_enabled is None:
             auto_enabled = self.service.config.get("auto_generate_scene_art", False)
@@ -738,9 +741,6 @@ class SceneArtMediaJobsMixin:
             except Exception:
                 pass
             return {"ok": True, "triggered": False, "reason": "disabled"}
-
-        if str(scope or "private").strip().lower() != "private":
-            return {"ok": True, "triggered": False, "reason": "group_scope_disallowed"}
 
         rid, world, presence, current_place = await asyncio.to_thread(
             self.service.resolve_active_context, role_id=role_id

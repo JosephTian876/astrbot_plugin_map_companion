@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import re
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -12,6 +13,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from .. import diagnostics
+from ..extension_window import inspect_cep_request_scope
 from .helpers import (
     DEFAULT_SYNC_CAPABILITIES,
     EXTENSION_PERMISSIONS_CHANGED_TOPIC,
@@ -43,14 +45,71 @@ class CepV2AdapterMixin:
             if generation != self._host_generation or self._host_api is not api or not self.is_connected:
                 return None
             if isinstance(api, ExtensionWindow):
-                request = args[0] if args else kwargs.get("request") or kwargs.get("payload")
-                if kwargs.get("scope") == "group" and fn in (self._get_cep_context, self._get_cep_visual_brief):
-                    return fn(*args, **kwargs)
+                request = args[0] if args else kwargs.get("request") or kwargs.get("payload") or kwargs.get("context")
+                scope_info = inspect_cep_request_scope(request, extra=kwargs)
+
+                def _invoke_globe_safe(
+                    *,
+                    bound_scope: str | None = None,
+                    bound_role: str | None = None,
+                    bound_user: str | None = None,
+                ) -> Any:
+                    safe_kw: dict[str, Any] = {}
+                    if bound_scope is not None:
+                        safe_kw["scope"] = bound_scope
+                    elif kwargs.get("scope") is not None:
+                        safe_kw["scope"] = kwargs["scope"]
+                    if bound_role is not None:
+                        safe_kw["role_id"] = bound_role
+                    elif kwargs.get("role_id") is not None:
+                        safe_kw["role_id"] = kwargs["role_id"]
+                    if bound_scope != "group":
+                        if bound_user is not None:
+                            safe_kw["user_id"] = bound_user
+                        elif kwargs.get("user_id") is not None:
+                            safe_kw["user_id"] = kwargs["user_id"]
+                    if args:
+                        return fn(args[0], **safe_kw)
+                    return fn(**safe_kw)
+
+                if scope_info["is_non_private"]:
+                    if fn in (
+                        self._get_cep_context,
+                        self._get_cep_visual_brief,
+                        self._get_cep_globe_telemetry,
+                    ):
+                        if fn == self._get_cep_globe_telemetry:
+                            return _invoke_globe_safe(bound_scope="group")
+                        non_priv_kw: dict[str, Any] = {"scope": "group"}
+                        if scope_info["role_id"]:
+                            non_priv_kw["role_id"] = scope_info["role_id"]
+                        if args:
+                            return fn(args[0], **non_priv_kw)
+                        return fn(**non_priv_kw)
+                    return None
+
                 grant = api.callback_target(request, capability)
+                if not grant and fn == self._get_cep_globe_telemetry:
+                    # Read-only Cottage 3D Voxel Globe telemetry (page_api.py) invokes
+                    # get_telemetry(scope="private", role_id=...) without an envelope.
+                    # Fail closed if ANY explicit envelope/context appears anywhere in request or kwargs.
+                    if not scope_info["has_explicit_envelope"]:
+                        tgt = api.target(
+                            role_id=scope_info["role_id"],
+                            user_id=scope_info["user_id"],
+                        )
+                        if tgt.get("ok") and capability in (tgt.get("capabilities") or ()):
+                            grant = tgt
                 if not grant:
                     return None
                 if fn == self._get_cep_context and self._state_current(grant):
                     return None
+                if fn == self._get_cep_globe_telemetry:
+                    return _invoke_globe_safe(
+                        bound_scope="private",
+                        bound_role=str(grant.get("map_role_id") or "") or None,
+                        bound_user=str(grant.get("user_id") or "") or None,
+                    )
             return fn(*args, **kwargs)
 
         return guarded
@@ -385,49 +444,82 @@ class CepV2AdapterMixin:
         return out
 
     def _dispatch_cep_result(self, result: Any) -> Any:
-        """Prevent silent coroutine drops when sync CEP ``emit_nowait`` runs off the main event loop."""
+        """Schedule awaitable CEP results cleanly so sync ``emit_nowait`` callers never leak coroutines."""
         if not inspect.isawaitable(result):
             return result
         try:
-            asyncio.get_running_loop()
-            return result
+            running_loop = asyncio.get_running_loop()
         except RuntimeError:
-            pass
+            running_loop = None
+        if running_loop is not None:
+            task = asyncio.ensure_future(result, loop=running_loop)
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            bg_tasks = getattr(self, "_cep_bg_tasks", None)
+            if not isinstance(bg_tasks, set):
+                bg_tasks = set()
+                self._cep_bg_tasks = bg_tasks
+            bg_tasks.add(task)
+            task.add_done_callback(bg_tasks.discard)
+            return task
         main_loop = getattr(self.service, "_main_event_loop", None)
         if main_loop is not None and not main_loop.is_closed() and main_loop.is_running():
             try:
-                asyncio.run_coroutine_threadsafe(result, main_loop)
+                fut = asyncio.run_coroutine_threadsafe(result, main_loop)
+                fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
                 return {"accepted": True, "dispatched": "main_loop"}
             except Exception as exc:
                 diagnostics.logger.debug("CEP coroutine dispatch onto main_loop skipped: %s", type(exc).__name__)
         return result
 
+    def _has_running_event_loop(self) -> bool:
+        try:
+            asyncio.get_running_loop()
+            return True
+        except RuntimeError:
+            return False
+
     def _needs_calendar_worker(self) -> bool:
         enabled = getattr(self.service, "uses_title_semantics", None)
         if not callable(enabled) or not enabled():
             return False
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return False
-        return True
+        return self._has_running_event_loop()
+
+    def _schedule_thread_offload(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """Schedule blocking sync work onto a worker thread via an awaitable Task.
+
+        Returning a tracked ``asyncio.Task`` (instead of a raw unscheduled coroutine)
+        ensures async CEP hosts can ``await`` the exact return value while fire-and-forget
+        sync callers never leak ``RuntimeWarning: coroutine was never awaited``.
+        """
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(asyncio.to_thread(fn, *args))
+        pending = getattr(self, "_cep_bg_tasks", None)
+        if not isinstance(pending, set):
+            pending = set()
+            self._cep_bg_tasks = pending
+        pending.add(task)
+
+        def _on_done(t: asyncio.Task[Any]) -> None:
+            pending.discard(t)
+            if t.cancelled():
+                return
+            try:
+                exc = t.exception()
+            except Exception:
+                exc = None
+            if exc is not None:
+                diagnostics.logger.debug("Background CEP worker task failed: %s", type(exc).__name__)
+
+        task.add_done_callback(_on_done)
+        return task
 
     def _on_cep_role_state_changed(self, payload: Mapping[str, Any] | None = None) -> Any:
         """CEP v1 ``role.state_changed`` subscriber (sleep, room_hint, room_sync, schedule, role_state, mood)."""
         if not self._is_enabled_fn() or not isinstance(payload, Mapping):
             return {"accepted": False}
-        if self._needs_calendar_worker() and not (
-            payload.get("kind") in ("sleep", "room_hint", "room_sync", "mood")
-            or payload.get("schema") == ROOM_SYNC_SCHEMA
-        ):
-            return asyncio.to_thread(self._on_cep_role_state_changed, dict(payload))
-        self.invalidate_snapshot_cache()
-        raw_rid = str(payload.get("role_id") or "").strip()
-        map_rid = ""
-        if raw_rid:
-            _, map_rid = self.bind_role_id_mapping(raw_rid)
         kind = str(payload.get("kind") or payload.get("state_kind") or "").strip().lower()
         action = str(payload.get("action") or "").strip().lower()
+        self.invalidate_snapshot_cache()
         if (
             kind in ("mood", "role_state", "state")
             or action in ("state.write", "state.maintain")
@@ -436,10 +528,24 @@ class CepV2AdapterMixin:
             or (isinstance(payload.get("role_state"), Mapping) and bool(payload.get("role_state")))
         ):
             self.invalidate_mood_cache()
-        if kind == "sleep" or "asleep" in payload or "is_sleeping" in payload:
-            return self.on_sleep_state_changed(payload)
         if kind == "room_sync" or str(payload.get("schema") or "").strip() == ROOM_SYNC_SCHEMA:
             return self._dispatch_cep_result(self.on_room_sync(payload))
+        if self._has_running_event_loop() and (
+            self._cep_mode or isinstance(self._host_api, ExtensionWindow) or self._needs_calendar_worker()
+        ):
+            return self._schedule_thread_offload(self._handle_cep_role_state_changed_sync, dict(payload))
+        return self._handle_cep_role_state_changed_sync(payload)
+
+    def _handle_cep_role_state_changed_sync(self, payload: Mapping[str, Any]) -> Any:
+        """Worker-thread safe body for ``role.state_changed`` (offloaded off the event loop)."""
+        raw_rid = str(payload.get("role_id") or "").strip()
+        map_rid = ""
+        if raw_rid:
+            _, map_rid = self.bind_role_id_mapping(raw_rid)
+        kind = str(payload.get("kind") or payload.get("state_kind") or "").strip().lower()
+        action = str(payload.get("action") or "").strip().lower()
+        if kind == "sleep" or "asleep" in payload or "is_sleeping" in payload:
+            return self.on_sleep_state_changed(payload)
         if kind == "room_hint" or isinstance(payload.get("room_hint"), Mapping):
             return self.on_room_hint(payload)
         if kind == "schedule" or isinstance(payload.get("schedule"), Mapping):
@@ -737,8 +843,16 @@ class CepV2AdapterMixin:
             }
 
         self.clear_caches()
+        clear_wx_fn = getattr(self.service, "clear_host_weather_cache", None)
+        if callable(clear_wx_fn):
+            clear_wx_fn()
         self._last_reconcile_mono = 0.0
         await asyncio.to_thread(self.refresh_authorized_window)
+        if bound and "room_state.sync" in cur_caps:
+            try:
+                await asyncio.to_thread(self.pull_room_sync)
+            except Exception as exc:
+                diagnostics.logger.debug("Permission hot-heal room_sync probe skipped: %s", type(exc).__name__)
 
         avatar_synced = False
         if avatar_needs_heal:
@@ -832,7 +946,7 @@ class CepV2AdapterMixin:
         return await self.reconcile_permissions_change_async(force=False, reason="watchdog")
 
     # ------------------------------------------------ CEP v2 External State & Afterglow
-    def sync_cep_v2_external_state(
+    def _prepare_cep_v2_external_state(
         self,
         *,
         scope: str = "private",
@@ -842,15 +956,15 @@ class CepV2AdapterMixin:
         host_api: Any | None = None,
         expected_scene: tuple[str, str, str, str, str] | None = None,
         note: str = "",
-    ) -> dict[str, Any]:
-        """Push declarative map/room location into CEP v2 ``companion.external-state.v1``."""
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Synchronous preparation for ``put_external_state`` (shared by sync & async entrypoints)."""
         if not self._is_enabled_fn() or not bool(self.service.config.get("enable_companion_bridge", True)):
-            return {"ok": False, "reason": "bridge_disabled"}
+            return {"ok": False, "reason": "bridge_disabled"}, None
         api = self._available_api(host_api)
         caps = self._peer(api)
         put_fn = caps.get("put_external_state") if caps is not None else None
         if put_fn is None:
-            return {"ok": False, "reason": "cep_v2_external_state_absent"}
+            return {"ok": False, "reason": "cep_v2_external_state_absent"}, None
 
         eff_scope = "private" if scope == "private" else "group"
         grant = None
@@ -858,9 +972,9 @@ class CepV2AdapterMixin:
         if isinstance(api, ExtensionWindow):
             grant = api.target(role_id=role_id, user_id=user_id)
             if not grant["ok"]:
-                return grant
+                return grant, None
             if eff_scope != "private" or "external_state.write" not in grant["capabilities"]:
-                return {"ok": False, "reason": "capability_denied"}
+                return {"ok": False, "reason": "capability_denied"}, None
             with self._cache_lock:
                 prior = self._state_leases.get(grant["window_id"])
             token = prior[2] if prior and prior[0] == grant["authorization_version"] else None
@@ -878,7 +992,7 @@ class CepV2AdapterMixin:
             snap.room_id or "",
             self.service.private_owner(world.role_id),
         ):
-            return {"ok": False, "reason": "scene_changed"}
+            return {"ok": False, "reason": "scene_changed"}, None
         active_room = None
         if not state["is_group"] and snap.room_id and snap.status not in ("commuting", "in_transit"):
             try:
@@ -887,11 +1001,39 @@ class CepV2AdapterMixin:
             except Exception:
                 active_room = None
 
+        light_bucket = self._quantize_light_bucket(snap.solar_phase, state.get("local_time_paren", ""))
+        raw_summary = str(state.get("summary") or snap.place_name or "")
+        # Strip minute-level HH:MM timestamps (collapse parenthesized timestamps first,
+        # then any remaining bare HH:MM tokens) so main chat prompt KV-Cache prefix stays stable.
+        kv_safe_summary = re.sub(
+            r"\s*[（(][^）)]*(?<!\d)\d{1,2}:\d{2}(?!\d)[^）)]*[）)]",
+            f"({light_bucket})",
+            raw_summary,
+        )
+        kv_safe_summary = re.sub(
+            r"(?<!\d)\d{1,2}:\d{2}(?!\d)(?:\s*[（(][^）)]{1,16}[）)])?",
+            light_bucket,
+            kv_safe_summary,
+        )
+        facts = dict(state.get("prompt_ctx") or {})
+        facts.pop("local_time", None)
+        facts["light"] = light_bucket
+        if isinstance(snap.weather, Mapping) and snap.weather:
+            if snap.weather.get("condition"):
+                facts["weather_condition"] = str(snap.weather["condition"])[:32]
+            if snap.weather.get("code"):
+                facts["weather_code"] = str(snap.weather["code"])[:32]
+            raw_temp = snap.weather.get("temperature_c")
+            if isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool):
+                facts["temperature_c"] = round(float(raw_temp), 1)
+            if snap.weather.get("source"):
+                facts["weather_source"] = str(snap.weather["source"])[:32]
+
         payload: dict[str, Any] = {
             "schema": EXTERNAL_STATE_SCHEMA,
             "source_plugin": PLUGIN_ID,
-            "summary": _truncate_chars(str(state.get("summary") or snap.place_name or ""), 160),
-            "facts": dict(state.get("prompt_ctx") or {}),
+            "summary": _truncate_chars(kv_safe_summary, 160),
+            "facts": facts,
             "room_category": "" if state["is_group"] else self._resolve_cep_space_category(snap, active_room, place),
             "busy_hint": "soft" if snap.status in ("commuting", "in_transit") else "none",
             "usage_hints": ["chat_ambient", "daily_selfie"],
@@ -912,7 +1054,8 @@ class CepV2AdapterMixin:
         }
         call_kwargs = put_fn.filter_kwargs(offered_kwargs)
         if put_fn.missing_required(3, call_kwargs):
-            return {"ok": False, "reason": "api_signature_incompatible"}
+            return {"ok": False, "reason": "api_signature_incompatible"}, None
+
         def _finalize_put_result(res_obj: Any, *, prechecked_current: bool = False) -> dict[str, Any]:
             if isinstance(res_obj, Mapping):
                 tok = str(res_obj.get("token") or "")
@@ -936,40 +1079,149 @@ class CepV2AdapterMixin:
                 return {"ok": True, "token": self._cep_v2_state_token, "payload": payload}
             return {"ok": res_obj is True, "payload": payload}
 
+        return None, {
+            "api": api,
+            "put_fn": put_fn,
+            "grant": grant,
+            "payload": payload,
+            "call_kwargs": call_kwargs,
+            "finalize": _finalize_put_result,
+        }
+
+    def sync_cep_v2_external_state(
+        self,
+        *,
+        scope: str = "private",
+        user_id: str = "",
+        role_id: str = "",
+        ttl_seconds: int = 900,
+        host_api: Any | None = None,
+        expected_scene: tuple[str, str, str, str, str] | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Push declarative map/room location into CEP v2 ``companion.external-state.v1``."""
+        err_res, prep = self._prepare_cep_v2_external_state(
+            scope=scope,
+            user_id=user_id,
+            role_id=role_id,
+            ttl_seconds=ttl_seconds,
+            host_api=host_api,
+            expected_scene=expected_scene,
+            note=note,
+        )
+        if err_res is not None or prep is None:
+            return err_res or {"ok": False, "reason": "host_unavailable"}
+        api = prep["api"]
+        put_fn = prep["put_fn"]
+        grant = prep["grant"]
+        payload = prep["payload"]
+        call_kwargs = prep["call_kwargs"]
+        _finalize_put_result = prep["finalize"]
         try:
             res = put_fn.call("map", "location", payload, **call_kwargs)
             if inspect.isawaitable(res):
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    discard_awaitable(res)
-                    return {"ok": False, "reason": "async_requires_loop"}
-
-                async def _await_put_and_update_lease() -> None:
+                async def _await_put_and_update_lease() -> dict[str, Any]:
                     try:
                         awaited = await res
                     except Exception as async_exc:
                         diagnostics.logger.debug(
                             "CEP v2 async put_external_state failed: %s", type(async_exc).__name__
                         )
-                        return
+                        return {"ok": False, "reason": "host_unavailable"}
                     if grant:
                         if api is not self._host_api:
-                            return
+                            return {"ok": False, "reason": "authorization_changed"}
                         try:
                             still_current = await asyncio.to_thread(api.current, grant)
                         except Exception:
-                            return
+                            return {"ok": False, "reason": "authorization_changed"}
                         if not still_current:
-                            return
-                    _finalize_put_result(awaited, prechecked_current=bool(grant))
+                            return {"ok": False, "reason": "authorization_changed"}
+                    return _finalize_put_result(awaited, prechecked_current=bool(grant))
 
-                task = loop.create_task(_await_put_and_update_lease())
-                task.add_done_callback(lambda t: t.cancelled() or t.exception())
-                return {"ok": True, "scheduled": True, "reason": "pending"}
+                running_loop: asyncio.AbstractEventLoop | None = None
+                try:
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    running_loop = None
+
+                if running_loop is not None:
+                    task = running_loop.create_task(_await_put_and_update_lease())
+                    task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+                    bg_tasks = getattr(self, "_cep_bg_tasks", None)
+                    if not isinstance(bg_tasks, set):
+                        bg_tasks = set()
+                        self._cep_bg_tasks = bg_tasks
+                    bg_tasks.add(task)
+                    task.add_done_callback(bg_tasks.discard)
+                    return {"ok": True, "scheduled": True, "reason": "pending"}
+
+                main_loop = getattr(self.service, "_main_event_loop", None)
+                if main_loop is not None and not main_loop.is_closed() and main_loop.is_running():
+                    fut = asyncio.run_coroutine_threadsafe(_await_put_and_update_lease(), main_loop)
+                    fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+                    return {"ok": True, "scheduled": True, "reason": "pending"}
+
+                discard_awaitable(res)
+                return {"ok": False, "reason": "async_requires_loop"}
             return _finalize_put_result(res)
         except Exception as exc:
             diagnostics.logger.debug("CEP v2 put_external_state failed: %s", type(exc).__name__)
+            return {"ok": False, "reason": "host_unavailable"}
+
+    async def sync_cep_v2_external_state_async(
+        self,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        scope: str = "private",
+        note: str = "",
+        ttl_seconds: int = 900,
+        host_api: Any | None = None,
+        expected_scene: tuple[str, str, str, str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Async entrypoint that truly awaits async CEP v2 hosts and reports their real result."""
+        loop = asyncio.get_running_loop()
+        if getattr(self.service, "_main_event_loop", None) is None:
+            self.service.set_main_event_loop(loop)
+        err_res, prep = await asyncio.to_thread(
+            self._prepare_cep_v2_external_state,
+            scope=scope,
+            user_id=user_id,
+            role_id=role_id,
+            ttl_seconds=ttl_seconds,
+            host_api=host_api,
+            expected_scene=expected_scene,
+            note=note,
+        )
+        if err_res is not None or prep is None:
+            return err_res or {"ok": False, "reason": "host_unavailable"}
+        api = prep["api"]
+        put_fn = prep["put_fn"]
+        grant = prep["grant"]
+        payload = prep["payload"]
+        call_kwargs = prep["call_kwargs"]
+        _finalize_put_result = prep["finalize"]
+        try:
+            raw_callable = getattr(put_fn, "fn", None)
+            is_coro = inspect.iscoroutinefunction(raw_callable) or inspect.iscoroutinefunction(
+                getattr(raw_callable, "__call__", None)
+            )
+            if is_coro:
+                res = put_fn.call("map", "location", payload, **call_kwargs)
+            else:
+                res = await asyncio.to_thread(put_fn.call, "map", "location", payload, **call_kwargs)
+            if inspect.isawaitable(res):
+                res = await res
+            if grant:
+                if api is not self._host_api:
+                    return {"ok": False, "reason": "authorization_changed"}
+                still_current = await asyncio.to_thread(api.current, grant)
+                if not still_current:
+                    return {"ok": False, "reason": "authorization_changed"}
+            return _finalize_put_result(res, prechecked_current=bool(grant))
+        except Exception as exc:
+            diagnostics.logger.debug("CEP v2 async put_external_state failed: %s", type(exc).__name__)
             return {"ok": False, "reason": "host_unavailable"}
 
     def record_cep_v2_afterglow(
@@ -1043,17 +1295,46 @@ class CepV2AdapterMixin:
         try:
             res = rec_fn.call(eff_event_id, **call_kwargs)
             if inspect.isawaitable(res):
+                async def _await_afterglow() -> Any:
+                    try:
+                        return await res
+                    except Exception as async_exc:
+                        diagnostics.logger.debug(
+                            "CEP v2 async record_external_afterglow failed: %s", type(async_exc).__name__
+                        )
+                        return {"ok": False, "reason": "host_unavailable"}
+
+                running_loop: asyncio.AbstractEventLoop | None = None
                 try:
-                    task = asyncio.get_running_loop().create_task(res)
-                    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    running_loop = None
+
+                if running_loop is not None:
+                    task = running_loop.create_task(_await_afterglow())
+                    task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+                    bg_tasks = getattr(self, "_cep_bg_tasks", None)
+                    if not isinstance(bg_tasks, set):
+                        bg_tasks = set()
+                        self._cep_bg_tasks = bg_tasks
+                    bg_tasks.add(task)
+                    task.add_done_callback(bg_tasks.discard)
                     out = {"ok": True, "scheduled": True, "event_id": eff_event_id, "ttl_seconds": offered["ttl_seconds"]}
                     self._last_afterglow_diag = out
                     return out
-                except RuntimeError:
-                    discard_awaitable(res)
-                    out = {"ok": False, "reason": "async_requires_loop"}
+
+                main_loop = getattr(self.service, "_main_event_loop", None)
+                if main_loop is not None and not main_loop.is_closed() and main_loop.is_running():
+                    fut = asyncio.run_coroutine_threadsafe(_await_afterglow(), main_loop)
+                    fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+                    out = {"ok": True, "scheduled": True, "event_id": eff_event_id, "ttl_seconds": offered["ttl_seconds"]}
                     self._last_afterglow_diag = out
                     return out
+
+                discard_awaitable(res)
+                out = {"ok": False, "reason": "async_requires_loop"}
+                self._last_afterglow_diag = out
+                return out
             ok_flag = _peer_result_ok(res)
             out = {
                 "ok": ok_flag,

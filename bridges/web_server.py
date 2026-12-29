@@ -39,14 +39,28 @@ try:
     from ..core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
     from ..core.map_service import MapCompanionService
     from ..core.sse_hub import DEFAULT_HEARTBEAT_SECONDS, extract_sse_frame_seq, format_sse_comment, format_sse_frame
-    from ..transport.http_core import STANDALONE, HttpResult, NeutralRequest, RouterContext, Upload
+    from ..transport.http_core import (
+        STANDALONE,
+        HttpResult,
+        NeutralRequest,
+        RouterContext,
+        Upload,
+        effective_request_scope,
+    )
     from ..transport.pack_upload import MAX_IMPORT_BODY_BYTES, spool_pack
     from ..transport.loopback import is_strict_loopback_request, open_local_url_safely
 except ImportError:
     from core.config_defaults import DEFAULT_STANDALONE_PORT, resolve_standalone_port
     from core.map_service import MapCompanionService
     from core.sse_hub import DEFAULT_HEARTBEAT_SECONDS, extract_sse_frame_seq, format_sse_comment, format_sse_frame
-    from transport.http_core import STANDALONE, HttpResult, NeutralRequest, RouterContext, Upload
+    from transport.http_core import (
+        STANDALONE,
+        HttpResult,
+        NeutralRequest,
+        RouterContext,
+        Upload,
+        effective_request_scope,
+    )
     from transport.pack_upload import MAX_IMPORT_BODY_BYTES, spool_pack
     from transport.loopback import is_strict_loopback_request, open_local_url_safely
 
@@ -257,9 +271,19 @@ async def _read_multipart(
             upload.data = b"".join(chunks)
         elif part.name:
             try:
-                upload.fields[part.name] = (await part.text()).strip()
+                text_val = (await part.text()).strip()
             except Exception:
+                if part.name in ("scope", "scope_kind"):
+                    upload.fields[part.name] = "group"
                 continue
+            if part.name in ("scope", "scope_kind"):
+                prev = str(upload.fields.get(part.name) or "").strip().lower()
+                if (prev and prev != "private") or (text_val and text_val.lower() != "private"):
+                    upload.fields[part.name] = "group"
+                else:
+                    upload.fields[part.name] = text_val
+            else:
+                upload.fields[part.name] = text_val
     return upload
 
 
@@ -684,10 +708,10 @@ class MapWebServer:
                 "mcp_endpoint": self._handle_mcp,
             }
             return native[spec.handler]
-        handler = router_mod.shared_handler(spec)
+        router_mod.shared_handler(spec)
 
         async def _view(request: web.Request) -> web.StreamResponse:
-            result = await handler(self._router_ctx, self._neutral_request(request))
+            result = await router_mod.dispatch_route(spec, self._router_ctx, self._neutral_request(request))
             return to_aiohttp_response(result)
 
         _view.__name__ = f"_handle_{spec.handler}"
@@ -718,6 +742,8 @@ class MapWebServer:
 
     @staticmethod
     async def _read_json(request: web.Request) -> dict[str, Any] | None:
+        if (request.content_type or "").lower().startswith("multipart/"):
+            return None
         try:
             data = await request.json()
             if not isinstance(data, dict):
@@ -725,9 +751,12 @@ class MapWebServer:
             out = data
         except (ValueError, TypeError, UnicodeError):
             return None
-        query_scope = (request.query.get("scope") or "").strip().lower()
-        if query_scope and "scope" not in out and "scope_kind" not in out:
-            out["scope"] = query_scope
+        if effective_request_scope(request) != "private":
+            out["scope"] = "group"
+        else:
+            query_scope = (request.query.get("scope") or "").strip().lower()
+            if query_scope and "scope" not in out and "scope_kind" not in out:
+                out["scope"] = query_scope
         return out
 
     def _resolve_active_world_map_art_key(self, world_id: str | None = None, role_id: str | None = None) -> str:
@@ -806,7 +835,7 @@ class MapWebServer:
 
     # ------------------------------------------------------------ Adapter-side: WS & SSE
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
-        ws_scope = "private" if request.query.get("scope", "private") == "private" else "group"
+        ws_scope = effective_request_scope(self._neutral_request(request))
         try:
             accepts = await asyncio.to_thread(
                 self.service.event_filter, role_id=request.query.get("role_id"), world_id=request.query.get("world_id"),
@@ -865,7 +894,7 @@ class MapWebServer:
 
     async def _handle_events_stream(self, request: web.Request) -> web.StreamResponse:
         """Real-time SSE stream with Last-Event-ID ring-buffer replay, 25s heartbeats, and leak-free cleanup."""
-        sse_scope = "private" if request.query.get("scope", "private") == "private" else "group"
+        sse_scope = effective_request_scope(self._neutral_request(request))
         try:
             accepts = await asyncio.to_thread(
                 self.service.event_filter, role_id=request.query.get("role_id"), world_id=request.query.get("world_id"),

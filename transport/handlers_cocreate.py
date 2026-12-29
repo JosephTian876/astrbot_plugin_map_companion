@@ -5,12 +5,11 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from .http_core import HttpResult, NeutralRequest, RouterContext, err, ok, route_handler
+from .http_core import HttpResult, NeutralRequest, RouterContext, effective_request_scope, err, ok, route_handler
 
 
 def _req_scope(req: NeutralRequest, body: dict[str, Any] | None = None) -> str:
-    values = (req.q("scope"), (body or {}).get("scope"), (body or {}).get("scope_kind"))
-    return "private" if all(str(item or "private").strip().lower() == "private" for item in values) else "group"
+    return effective_request_scope(req, payload=body)
 
 
 @route_handler("cocreate_state")

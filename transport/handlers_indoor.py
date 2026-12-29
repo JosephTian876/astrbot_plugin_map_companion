@@ -21,6 +21,7 @@ from .http_core import (
     RouterContext,
     binary,
     body_call,
+    effective_request_scope,
     empty,
     err,
     file_result,
@@ -61,7 +62,7 @@ async def h_indoor_ensure(ctx: RouterContext, req: NeutralRequest) -> HttpResult
                 role_id=payload.get("role_id"),
                 place_name=payload.get("place_name"),
                 use_llm=bool(payload.get("use_llm", False)),
-                scope=str(payload.get("scope") or "private"),
+                scope=effective_request_scope(req, payload=payload),
             )
         )
     except Exception as exc:
@@ -76,10 +77,12 @@ route_handler("indoor_ai_remodel")(body_call("ai_remodel_indoor_space"))
 @route_handler("vision_snapshot")
 async def h_vision_snapshot(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
+        upload_fields: dict[str, str] | None = None
         if req.is_multipart:
             if req.is_dashboard:
                 # Dashboard: bytes read with a 4 MiB+1 cap (no rejection); metadata from QUERY only.
                 upload = await req.multipart(("file", "image", "snapshot"), _DASHBOARD_VISION_CAP)
+                upload_fields = upload.fields
                 raw = (
                     upload.data
                     if upload.data is not None
@@ -94,12 +97,13 @@ async def h_vision_snapshot(ctx: RouterContext, req: NeutralRequest) -> HttpResu
                 }
             else:
                 upload = await req.multipart(("file", "image", "snapshot"), None)
+                upload_fields = upload.fields
                 meta = {str(k): str(v).strip() for k, v in upload.fields.items() if k}
                 payload = {**meta, "raw_bytes": upload.data if upload.found else None}
         else:
             payload = await req.json()
-        if req.qs("scope", "private") != "private":
-            return err("实时画面仅限私人窗口。", 403)
+        if effective_request_scope(req, payload=payload, fields=upload_fields) != "private":
+            return err("实时画面仅限私人窗口。", 403, strict=True)
         for key in ("role_id", "world_id", "layout_rev"):
             if req.q(key) is not None:
                 payload.setdefault(key, req.q(key))
@@ -143,7 +147,7 @@ async def h_indoor_proposals_list(ctx: RouterContext, req: NeutralRequest) -> Ht
         return ok(
             await asyncio.to_thread(
                 ctx.service.list_room_proposals,
-                scope=req.qs("scope", "private"),
+                scope=effective_request_scope(req),
                 space_id=req.q("space_id") or None,
                 status=req.q("status") or "pending",
                 role_id=req.q("role_id") or None,
@@ -173,7 +177,7 @@ async def h_indoor_proposal_decide(ctx: RouterContext, req: NeutralRequest) -> H
     try:
         proposal_id = req.param("proposal_id")
         payload = await req.json()
-        if req.qs("scope", "private") != "private":
+        if effective_request_scope(req, payload=payload) != "private":
             return err("仅私人窗口可以操作装修提案。", 403)
         return await _decide(ctx, proposal_id, payload)
     except ValueError as exc:
@@ -187,7 +191,7 @@ async def h_indoor_proposal_decide_post(ctx: RouterContext, req: NeutralRequest)
     try:
         payload = await req.json()
         proposal_id = str(payload.get("proposal_id") or "").strip()
-        if req.qs("scope", "private") != "private":
+        if effective_request_scope(req, payload=payload) != "private":
             return err("仅私人窗口可以操作装修提案。", 403)
         return await _decide(ctx, proposal_id, payload)
     except ValueError as exc:
@@ -205,7 +209,7 @@ def _limit(req: NeutralRequest, default: int) -> int:
 
 @route_handler("indoor_history_list")
 async def h_indoor_history_list(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    if req.qs("scope", "private") != "private":
+    if effective_request_scope(req) != "private":
         return err("仅私人窗口可以查看装修历史。", 403)
     limit = _limit(req, 20)
     try:
@@ -227,7 +231,7 @@ async def h_indoor_history_restore(ctx: RouterContext, req: NeutralRequest) -> H
     try:
         rev = int(req.param("rev"))
         payload = await req.json()
-        if req.qs("scope", "private") != "private" or payload.get("scope", "private") != "private":
+        if effective_request_scope(req, payload=payload) != "private":
             return err("仅私人窗口可以恢复装修历史。", 403)
         if "rev" in payload and payload["rev"] != rev:
             return err("目标布局版本不一致。", 400)
@@ -250,7 +254,7 @@ async def h_indoor_history_restore(ctx: RouterContext, req: NeutralRequest) -> H
 async def h_indoor_history_restore_post(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
     try:
         payload = await req.json()
-        if req.qs("scope", "private") != "private" or payload.get("scope", "private") != "private":
+        if effective_request_scope(req, payload=payload) != "private":
             return err("仅私人窗口可以恢复装修历史。", 403)
         rev = int(payload.get("rev", payload.get("layout_rev", 0)))
         return ok(
@@ -270,7 +274,7 @@ async def h_indoor_history_restore_post(ctx: RouterContext, req: NeutralRequest)
 
 @route_handler("indoor_blueprint_export")
 async def h_indoor_blueprint_export(ctx: RouterContext, req: NeutralRequest) -> HttpResult:
-    if req.qs("scope", "private") != "private":
+    if effective_request_scope(req) != "private":
         return err("仅私人窗口可以导出户型。", 403)
     try:
         return ok(
@@ -333,7 +337,7 @@ async def h_offline_packs_download(ctx: RouterContext, req: NeutralRequest) -> H
     try:
         payload = await req.json()
         allow_routes = payload.get("include_cached_routes") is True
-        scope = str(payload.get("scope") or "private").strip().lower()
+        scope = effective_request_scope(req, payload=payload)
         if allow_routes and (scope != "private" or not payload.get("role_id") or not payload.get("world_id")):
             raise ValueError("附带路线前请在私有地图中选定角色和世界。")
         return ok(ctx.service.offline_packs.start_download(payload))
