@@ -6,7 +6,7 @@
 import { displayTheme } from "./theme-core.js";
 import { apiClient, resolveSafeAvatarSrc } from "./api-client.js";
 import { store } from "./state-store.js";
-import { renderAvatarSyncStatus } from "./linkage-diagnostics.js";
+import { renderAvatarSyncStatus, formatUnifiedTemp } from "./linkage-diagnostics.js";
 
 function esc(str) {
   return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -114,6 +114,105 @@ export function syncCustomImageSecretUi(config = {}, { readOnly = false } = {}) 
   return { stateKey, keySet, keyHint, clearChecked, hasDraft: Boolean(draftVal) };
 }
 
+export function renderWeatherSyncCard(state = {}, { forceForm = false, freezeForm = false } = {}) {
+  if (typeof document === "undefined") return null;
+  const section = document.getElementById("settings-weather-sync-section");
+  if (!section) return null;
+  const cfg = state?.config || {};
+  const diag = state?.weather_diagnostics && typeof state.weather_diagnostics === "object"
+    ? state.weather_diagnostics
+    : null;
+  const snap = state?.scene_snapshot || {};
+  const activeW = diag?.active_weather || {
+    condition: diag?.active_condition ?? snap.weather?.condition,
+    temperature_c: diag?.active_temperature_c ?? snap.weather?.temperature_c,
+  };
+  const hostW = diag?.companion_weather || (
+    diag?.host_weather_present || diag?.host_condition || diag?.host_location
+      ? {
+          city: diag?.host_location || "",
+          condition: diag?.host_condition || "",
+          temperature_c: diag?.host_temperature_c ?? null,
+        }
+      : null
+  );
+  const mode = String(diag?.mode || cfg.weather_sync_mode || "auto_match").trim().toLowerCase();
+  const safeMode = ["auto_match", "follow_companion", "open_meteo_only"].includes(mode) ? mode : "auto_match";
+
+  const modeSel = document.getElementById("settings-weather-sync-mode");
+  if (modeSel && (!freezeForm || forceForm) && (forceForm || document.activeElement !== modeSel)) {
+    modeSel.value = safeMode;
+  }
+
+  const badge = document.getElementById("settings-weather-sync-badge");
+  const status = String(diag?.match_status || "").trim();
+  const srcCode = String(diag?.active_source_code || "").trim();
+  const needsAuth = Boolean(diag?.needs_cottage_auth || status === "permission_missing" || status === "permission_denied");
+  const isWarnStatus = needsAuth || [
+    "city_mismatch",
+    "station_mismatch",
+    "host_weather_empty",
+    "host_weather_stale",
+    "companion_no_weather",
+    "offline_fallback",
+    "standalone_offline",
+  ].includes(status) || srcCode === "fallback";
+  if (badge) {
+    const label = diag?.status_badge || (srcCode === "host" ? "与陪伴小屋同源" : srcCode === "live" ? "实时公开天气" : "等待同步");
+    const isOk = status === "synced_from_companion" || (!isWarnStatus && (srcCode === "live" || srcCode === "host"));
+    badge.textContent = label;
+    badge.className = `mc-badge ${isOk ? "mc-badge-ok" : isWarnStatus ? "mc-badge-warn" : ""}`;
+  }
+
+  const summaryEl = document.getElementById("settings-weather-sync-summary");
+  if (summaryEl) {
+    const mapCity = String(diag?.map_city || snap.city || snap.place_name || "当前地点").trim();
+    const mapCond = String(activeW.condition || "晴").trim();
+    const mapTemp = formatUnifiedTemp(activeW.temperature_c);
+    const mapPart = `地图当前：${mapCity} · ${mapCond}${mapTemp ? ` ${mapTemp}` : ""}`;
+    let hostPart = "";
+    if (hostW && (hostW.condition || hostW.city)) {
+      const hCity = String(hostW.city || "陪伴城市").trim();
+      const hTemp = formatUnifiedTemp(hostW.temperature_c);
+      hostPart = ` ｜ 陪伴小屋：${hCity}${hostW.condition ? ` · ${hostW.condition}` : ""}${hTemp ? ` ${hTemp}` : ""}`;
+    } else if (diag?.companion_connected === false) {
+      hostPart = " ｜ 陪伴小屋：未连接（独立模式）";
+    } else if (diag) {
+      hostPart = " ｜ 陪伴小屋：暂无缓存天气";
+    }
+    summaryEl.textContent = `${mapPart}${hostPart}`;
+  }
+
+  const diagEl = document.getElementById("settings-weather-sync-diagnosis");
+  if (diagEl) {
+    const text = String(diag?.diagnosis_zh || diag?.reason_zh || "").trim() ||
+      (safeMode === "follow_companion"
+        ? "当前已开启「始终跟随陪伴小屋天气」，点下方按钮可立即测试并刷新。"
+        : "点击「立即同步并测试天气」可一键拉取最新实况并核对与陪伴小屋的同步状态。");
+    diagEl.textContent = text;
+    const isOk = status === "synced_from_companion" || (!isWarnStatus && srcCode === "live");
+    diagEl.classList?.toggle?.("is-warn", Boolean(isWarnStatus));
+    diagEl.classList?.toggle?.("is-ok", Boolean(!isWarnStatus && isOk));
+  }
+
+  const followBtn = document.getElementById("btn-weather-follow-companion");
+  if (followBtn) {
+    const canSwitch = Boolean(diag?.can_switch_follow_companion && safeMode !== "follow_companion" && state?.scope === "private");
+    followBtn.hidden = !canSwitch;
+  }
+
+  const cottageBtn = document.getElementById("btn-weather-open-cottage");
+  if (cottageBtn) {
+    cottageBtn.hidden = state?.scope !== "private";
+    cottageBtn.textContent = needsAuth
+      ? "🔐 前往陪伴小屋开启授权 →"
+      : "🏡 前往陪伴小屋调天气 →";
+    if (cottageBtn.dataset) cottageBtn.dataset.cottageTarget = needsAuth ? "auth" : "weather";
+  }
+
+  return { mode: safeMode, status, srcCode };
+}
+
 export function renderSettingsFormValues(ui, state, { forceForm = false } = {}) {
   if (!state || typeof document === "undefined") return;
   if (!document.getElementById("modal-settings")) return;
@@ -152,6 +251,7 @@ export function renderSettingsFormValues(ui, state, { forceForm = false } = {}) 
     setVal("settings-custom-image-model", cfg.custom_image_model || "");
     syncCustomImageSecretUi(cfg, { readOnly: state.scope !== "private" });
   }
+  renderWeatherSyncCard(state, { forceForm, freezeForm });
 
   const brandCustom = Boolean(state.brand_icon?.custom);
   const brandSrc =

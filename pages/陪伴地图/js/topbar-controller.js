@@ -100,6 +100,7 @@ export class TopbarController {
         onNavigateCottage: () => this._callbacks.onOpenCottageAuth?.(),
         onSyncNow: () => this._callbacks.onSyncLinkage?.(),
         onApplyStandardPreset: (preset) => this._callbacks.onApplyLinkagePreset?.(preset),
+        onOpenWeatherSettings: () => this._callbacks.onOpenWeatherSettings?.(),
       };
       if (typeof this._callbacks.openPopover === "function") { this._callbacks.openPopover(anchor, this._latestState || {}, opts); return; }
       void import("./linkage-diagnostics.js?v=1.3.2").then((m) => m.openLinkageDiagnosticPopover(anchor, this._latestState || {}, opts));
@@ -255,8 +256,19 @@ export class TopbarController {
       const followNote = isFollowMode
         ? ` · 作息同频你的时区${realLocalClock ? `（${parts.city || "当地"}真实时刻 ${realLocalClock}）` : "（保留当地风景与天气）"}`
         : "";
-      const tip = `${parts.fullText}${placeNote}${srcNote}${followNote}`;
-      if (livePill) livePill.title = tip;
+      const isGroupScope = state.scope === "group";
+      const tip = `${parts.fullText}${placeNote}${srcNote}${followNote}${isGroupScope ? "" : "（点击查看或调整天气同步）"}`;
+      if (livePill) {
+        livePill.title = tip;
+        livePill.classList?.toggle?.("is-clickable", !isGroupScope);
+        if (isGroupScope) {
+          livePill.removeAttribute?.("role");
+          livePill.removeAttribute?.("tabindex");
+        } else {
+          if (!livePill.getAttribute?.("role")) livePill.setAttribute?.("role", "button");
+          if (!livePill.getAttribute?.("tabindex")) livePill.setAttribute?.("tabindex", "0");
+        }
+      }
       if (timeEl) timeEl.title = tip;
       liveText.title = tip;
     }

@@ -8,6 +8,8 @@
 
 import { apiClient } from "./api-client.js";
 import { bindSettingsForm } from "./settings-persistence.js";
+import { renderWeatherSyncCard } from "./settings-form-renderer.js";
+import { openCottageAuthAction } from "./linkage-diagnostics.js";
 import { writeAvatar, receiveAvatarMode } from "./avatar-requests.js";
 import { avatarBelongsTo } from "./avatar-state.js";
 import { store } from "./state-store.js";
@@ -113,6 +115,14 @@ export function openSettingsModal(app, sectionId = null) {
   app?.ensureCinemaControllers?.();
   app?.offlinePacksUi?.refresh?.();
   app?.modelSettings?.refreshProviders?.();
+  const target = store.target;
+  apiClient.getWeatherStatus({ role_id: target.role_id, world_id: target.world_id })
+    .then((res) => {
+      if (target !== store.target || !res?.weather_diagnostics) return;
+      store.applyLivePatch({ weather_diagnostics: res.weather_diagnostics }, "weather_status");
+      renderWeatherSyncCard(store.state, { freezeForm: ui?.isSettingsModalOpen?.() });
+    })
+    .catch(() => {});
   if (sectionId) {
     requestAnimationFrame(() => {
       if (!ui?.isSettingsModalOpen?.()) return;
@@ -143,6 +153,81 @@ export function bindSettingsAndMediaEvents(app) {
   document.getElementById("btn-engine-status-pill")?.addEventListener("click", () => openSettings());
   document.getElementById("btn-brand-icon")?.addEventListener("click", () => openSettings("settings-brand-icon-section"));
   document.getElementById("sidebar-role-avatar")?.addEventListener("click", () => openSettings("settings-avatar-section"));
+  const topLivePill = document.getElementById("topbar-live-pill");
+  const openWeatherSettingsIfPrivate = () => {
+    if (store.state.scope === "group") return;
+    openSettings("settings-weather-sync-section");
+  };
+  topLivePill?.addEventListener("click", openWeatherSettingsIfPrivate);
+  topLivePill?.addEventListener("keydown", (ev) => {
+    if (store.state.scope === "group") return;
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      openWeatherSettingsIfPrivate();
+    }
+  });
+
+  // ==================== 天气同步即时诊断 & 一键测试按钮 ====================
+  const runWeatherSync = async (overrideMode = null) => {
+    if (store.target.scope !== "private") {
+      ui.toast("群聊视角仅可查看天气，请在私聊窗口同步或修改天气策略。", "warn");
+      return;
+    }
+    const syncBtn = document.getElementById("btn-sync-weather-now");
+    const followBtn = document.getElementById("btn-weather-follow-companion");
+    const modeSel = document.getElementById("settings-weather-sync-mode");
+    const mode = overrideMode || modeSel?.value || store.state.config?.weather_sync_mode || "auto_match";
+    if (syncBtn) {
+      syncBtn.disabled = true;
+      syncBtn.textContent = "⏳ 正在同步并测试天气…";
+    }
+    if (followBtn) followBtn.disabled = true;
+    try {
+      const target = store.target;
+      const res = await apiClient.syncWeather({
+        role_id: target.role_id,
+        world_id: target.world_id,
+        mode,
+      });
+      if (target !== store.target) return;
+      const patch = {};
+      if (res?.weather_diagnostics) patch.weather_diagnostics = res.weather_diagnostics;
+      if (res?.scene_snapshot) patch.scene_snapshot = res.scene_snapshot;
+      if (res?.config) patch.config = res.config;
+      if (Object.keys(patch).length) store.applyLivePatch(patch, "weather_sync");
+      if (app.settingsSession && res?.config) {
+        app.settingsSession.config = store.state.config;
+        if (Number.isInteger(res.config.settings_revision)) {
+          app.settingsSession.revision = res.config.settings_revision;
+        }
+        app.settingsSession.changed.delete("weather-sync-mode");
+      }
+      renderWeatherSyncCard(store.state, { forceForm: true });
+      const tone = res?.weather_diagnostics?.match_status === "synced_from_companion" ||
+        res?.weather_diagnostics?.active_source_code === "live"
+        ? "info"
+        : "warn";
+      ui.toast(res?.message || "天气同步已完成。", tone, 4200);
+    } catch (err) {
+      ui.toast(err?.message || "天气同步失败，请稍后重试。", "risk");
+    } finally {
+      if (syncBtn) {
+        syncBtn.disabled = false;
+        syncBtn.textContent = "🔄 立即同步并测试天气";
+      }
+      if (followBtn) followBtn.disabled = false;
+    }
+  };
+  document.getElementById("btn-sync-weather-now")?.addEventListener("click", () => runWeatherSync());
+  document.getElementById("btn-weather-follow-companion")?.addEventListener("click", () => runWeatherSync("follow_companion"));
+  document.getElementById("btn-weather-open-cottage")?.addEventListener("click", (ev) => {
+    if (store.state?.scope !== "private") return;
+    const isAuth = ev.currentTarget?.dataset?.cottageTarget === "auth";
+    void openCottageAuthAction(app, store, {
+      section: isAuth ? "action" : "perception",
+      focus: isAuth ? "cep-auth" : "weather",
+    });
+  });
 
   const write = (kind, action, target = store.target) => writeAvatar(kind, target, async current => {
     try {
@@ -303,6 +388,7 @@ export function bindSettingsAndMediaEvents(app) {
         character_avatar_mode: "auto_sync",
         character_avatar_url: "",
         user_avatar_mode: "auto_qq",
+        weather_sync_mode: "auto_match",
         proxy_url: "",
         proxy_bypass_domains: ["localhost", "127.0.0.1", "::1", ".amap.com", "restapi.amap.com"],
         scene_auto_generate: false,

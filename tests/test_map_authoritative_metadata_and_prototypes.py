@@ -8,7 +8,7 @@ Covers:
 3. Zero-LLM <0.3ms Embedding SemanticPrototypeRouter for 11 indoor archetypes, world styles,
    and persona templates + tau=0.62 Fail-Open + graceful degradation without embedder.
 4. scene_art Strict JSON refine contract (overrides_weather/lighting/framing, refused)
-   + A-class _NSFW_TAG_RE guardrail retention + deletion of 169-branch override/refusal regexes.
+   + removal of dead _NSFW_TAG_RE regex & 169-branch override/refusal regexes.
 5. Golden 6-group adversarial regression matrix (incl. "French restaurant", "forest walk",
    "海底捞火锅店", WMO boundary codes, and non-matching prototype Fail-Open).
 """
@@ -172,9 +172,8 @@ def test_deleted_lexicon_tables_are_permanently_removed():
     assert not hasattr(scene_common, "_FRAMING_OVERRIDE_RE")
     assert not hasattr(scene_common, "_LLM_REFUSAL_RE")
     assert not hasattr(scene_common, "_LLM_PREFIX_RE")
-    # A-class safety guardrail MUST remain intact
-    assert hasattr(scene_common, "_NSFW_TAG_RE")
-    assert scene_common._NSFW_TAG_RE.search("rating:explicit, nude") is not None
+    # Dead regex _NSFW_TAG_RE permanently removed (zero over-defense)
+    assert not hasattr(scene_common, "_NSFW_TAG_RE")
 
 
 # ---------------------------------------------------------------------------

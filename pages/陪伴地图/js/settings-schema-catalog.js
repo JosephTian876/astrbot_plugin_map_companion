@@ -33,6 +33,7 @@ export const LOCAL_REGISTRY_SCHEMA_KEYS = Object.freeze({
   "setting:home_lat": "geo_network.user_home_lat",
   "setting:home_lng": "geo_network.user_home_lng",
   "setting:home_tz": "geo_network.user_home_timezone",
+  "setting:weather_sync_mode": "geo_network.weather_sync_mode",
   "setting:proxy_url": "geo_network.proxy_url",
   "setting:proxy_bypass": "geo_network.proxy_bypass_domains",
   "setting:google3d_fuse": "geo_network.google_3d_monthly_cap",

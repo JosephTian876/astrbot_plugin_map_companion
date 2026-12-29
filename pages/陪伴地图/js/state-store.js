@@ -248,6 +248,7 @@ class StateStore {
         user_home_lng: null,
         user_home_timezone: "Asia/Shanghai",
         role_timezone_mode: "follow_user",
+        weather_sync_mode: "auto_match",
         proxy_url: "",
         proxy_bypass_domains: ["localhost", "127.0.0.1", "::1", ".amap.com", "restapi.amap.com"],
         character_avatar_mode: "auto_sync",
@@ -341,6 +342,7 @@ class StateStore {
       },
       user_live_context: null,
       companion_connected: false,
+      weather_diagnostics: null,
       connected_role_profile: null,
       private_chat_binding: null,
       tunnel: null,
@@ -661,7 +663,7 @@ class StateStore {
       ...this._defaults, scope, authEpoch: (this._state.authEpoch || 0) + 1, client_scope: "",
       world_revision: "", world_edit_version: 0, edit_version: 0, media_version: 0, itinerary_version: 0,
       providerCatalog: null, inspectedMemories: [], companion_permissions: null, role_activities: [],
-      bridge_tier: "", linkage_status: "", linkage_diagnostics: null,
+      bridge_tier: "", linkage_status: "", linkage_diagnostics: null, cottage_room_sync: null, weather_diagnostics: null,
       deviceSyncPending: false, user_device_context: null, spatial_activity: null,
       companion_snapshot: null, user_home: null, user_travel_state: null, user_trip_plan: null,
       liveCottageTheme: null, initialTheme: null, world_map_image_url: "",
@@ -790,6 +792,7 @@ class StateStore {
         bridge_tier: isGroup ? "" : String(data.bridge_tier || ""),
         linkage_status: isGroup ? "" : String(data.linkage_status || ""),
         linkage_diagnostics: isGroup ? null : data.linkage_diagnostics ?? null,
+        weather_diagnostics: isGroup ? null : data.weather_diagnostics ?? null,
         worlds: Array.isArray(data.worlds) ? data.worlds : prior.worlds,
         presets: Array.isArray(data.presets) ? data.presets : prior.presets,
         places,
@@ -831,7 +834,7 @@ class StateStore {
         companion_connected: Boolean(data.companion_connected),
         daily_outfit: data.daily_outfit ?? scene_snapshot?.daily_outfit ?? prior.daily_outfit ?? null,
         body_clock: data.body_clock ?? scene_snapshot?.body_clock ?? prior.body_clock ?? null,
-        cottage_room_sync: data.cottage_room_sync ?? scene_snapshot?.cottage_room_sync ?? prior.cottage_room_sync ?? null,
+        cottage_room_sync: isGroup ? null : (data.cottage_room_sync ?? scene_snapshot?.cottage_room_sync ?? prior.cottage_room_sync ?? null),
         story_arc: isGroup ? null : ("story_arc" in data ? data.story_arc : prior.story_arc ?? null),
         dual_city_resonance: isGroup ? null : ("dual_city_resonance" in data ? data.dual_city_resonance : prior.dual_city_resonance ?? null),
         step_fog: isGroup ? null : ("step_fog" in data ? data.step_fog : prior.step_fog ?? null),
@@ -897,8 +900,8 @@ class StateStore {
     const isGroup = this._state.scope === "group";
     if (isGroup && reason === "user_device_update") return;
     const patch = {};
-    for (const key of ["revision", "server_boot_id", "latest_sse_seq", "world_revision", "role_activities", "companion_permissions", "bridge_tier", "linkage_status", "linkage_diagnostics"]) {
-      if (key in data && !(isGroup && ["role_activities", "companion_permissions", "bridge_tier", "linkage_status", "linkage_diagnostics"].includes(key))) patch[key] = data[key];
+    for (const key of ["revision", "server_boot_id", "latest_sse_seq", "world_revision", "role_activities", "companion_permissions", "bridge_tier", "linkage_status", "linkage_diagnostics", "weather_diagnostics"]) {
+      if (key in data && !(isGroup && ["role_activities", "companion_permissions", "bridge_tier", "linkage_status", "linkage_diagnostics", "weather_diagnostics"].includes(key))) patch[key] = data[key];
     }
     if (Array.isArray(data.edges)) patch.edges = data.edges;
     if (Array.isArray(data.worlds)) patch.worlds = data.worlds;
@@ -1027,7 +1030,8 @@ class StateStore {
     if (typeof data.companion_connected === "boolean") patch.companion_connected = data.companion_connected;
     if ("daily_outfit" in data) patch.daily_outfit = data.daily_outfit ?? null;
     if ("body_clock" in data) patch.body_clock = data.body_clock ?? null;
-    if ("cottage_room_sync" in data) patch.cottage_room_sync = data.cottage_room_sync ?? null;
+    if (isGroup) patch.cottage_room_sync = null;
+    else if ("cottage_room_sync" in data) patch.cottage_room_sync = data.cottage_room_sync ?? null;
     if (!isGroup && "last_dream" in data) patch.last_dream = data.last_dream ?? null;
     if (!isGroup && "spatial_activity" in data) {
       patch.spatial_activity = data.spatial_activity ?? null;

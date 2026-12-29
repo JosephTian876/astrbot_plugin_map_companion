@@ -142,9 +142,9 @@ function makeFakeElement(tag = "div", id = "") {
   return el;
 }
 
-test("PR-S3 Gate C: 100% of _conf_schema.json leaf keys (68/68) are indexed and searchable in Layer 6", () => {
+test("PR-S3 Gate C: 100% of _conf_schema.json leaf keys (69/69) are indexed and searchable in Layer 6", () => {
   const schemaEntries = collectSchemaLeafKeys();
-  assert.equal(schemaEntries.length, 68, `Expected 68 _conf_schema.json leaf keys, got ${schemaEntries.length}`);
+  assert.equal(schemaEntries.length, 69, `Expected 69 _conf_schema.json leaf keys, got ${schemaEntries.length}`);
 
   const items = buildAllSixLayerItems({});
   const settingsLayer = items.filter((item) => item.layer === "settings");
@@ -177,6 +177,8 @@ test("PR-S3 Gate C: 100% of _conf_schema.json leaf keys (68/68) are indexed and 
   for (const [query, expectedKey] of [
     ["总开关", "basic.enabled"],
     ["高德密钥", "geo_network.amap_js_key"],
+    ["天气同步", "geo_network.weather_sync_mode"],
+    ["陪伴天气", "geo_network.weather_sync_mode"],
     ["天地图密钥", "geo_network.tianditu_token"],
     ["瓦片缓存", "geo_network.tile_cache_max_mb"],
     ["自主行程", "autonomy.autonomous_itinerary_enabled"],

@@ -497,12 +497,26 @@ export function attachLazyControllers(app) {
       ["btn-engine-status-pill", null],
       ["btn-brand-icon", "settings-brand-icon-section"],
       ["sidebar-role-avatar", "settings-avatar-section"],
+      ["topbar-live-pill", "settings-weather-sync-section"],
     ]) {
-      document.getElementById(id)?.addEventListener("click", () => {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      const trigger = () => {
+        if (id === "topbar-live-pill" && store.state.scope === "group") return;
         if (!loaded.settingsMedia) {
           app.ensureSettingsMedia().then((m) => m.openSettingsModal?.(app, sectionId));
         }
-      });
+      };
+      el.addEventListener("click", trigger);
+      if (id === "topbar-live-pill") {
+        el.addEventListener("keydown", (ev) => {
+          if (store.state.scope === "group") return;
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            trigger();
+          }
+        });
+      }
     }
     document.getElementById("btn-add-photo")?.addEventListener("click", () => app.ui.openAddPhotoModal());
     document.getElementById("btn-add-memory")?.addEventListener("click", () => app.ui.openAddMemoryModal());

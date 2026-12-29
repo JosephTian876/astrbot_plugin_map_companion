@@ -456,8 +456,11 @@ test("v1.2.0 Lazy DOM Hydration Regressions: custom zoom, pop-btn-drag-edit, Ctr
 test("v1.2.0 Shared Wiki Guard JSON SSOT between Python & JS", () => {
   const jsonPath = path.join(JS_DIR, "wiki-guard-patterns.json");
   const patterns = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
-  assert.ok(typeof patterns.zh === "string" && patterns.zh.length > 0);
-  assert.ok(typeof patterns.en === "string" && patterns.en.length > 0);
+  assert.ok(Array.isArray(patterns.excluded_pageprops) && patterns.excluded_pageprops.length > 0);
+  assert.ok(Array.isArray(patterns.excluded_categories) && patterns.excluded_categories.length > 0);
+  assert.equal(Number(patterns.max_distance_km), 60);
+  assert.equal("zh" in patterns, false, "Disaster title regex blacklist must be removed");
+  assert.equal("en" in patterns, false, "Disaster title regex blacklist must be removed");
   const streetSrc = fs.readFileSync(path.join(JS_DIR, "map-streetview-modal.js"), "utf8");
   assert.ok(streetSrc.includes("wiki-guard-patterns.json"));
 });

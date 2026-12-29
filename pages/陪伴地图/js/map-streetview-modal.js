@@ -132,9 +132,17 @@ export async function resolveProxiedImageUrl(upstreamUrl, apiClient) {
 
 // ==================== 3. Wikipedia / Wikimedia Commons 知识卡片客户端 ====================
 
-export const MAX_WIKI_SEARCH_DISTANCE_KM = 60.0;
-const WIKI_DISASTER_ZH_RE = new RegExp(wikiGuardPatterns.zh);
-const WIKI_DISASTER_EN_RE = new RegExp(wikiGuardPatterns.en, "i");
+export const MAX_WIKI_SEARCH_DISTANCE_KM = Number(wikiGuardPatterns?.max_distance_km) || 60.0;
+const WIKI_EXCLUDED_PAGEPROPS = new Set(
+  (Array.isArray(wikiGuardPatterns?.excluded_pageprops) ? wikiGuardPatterns.excluded_pageprops : ["disambiguation"])
+    .map((p) => String(p || "").trim().toLowerCase())
+    .filter(Boolean)
+);
+const WIKI_EXCLUDED_CATEGORIES = (
+  Array.isArray(wikiGuardPatterns?.excluded_categories) ? wikiGuardPatterns.excluded_categories : []
+)
+  .map((c) => String(c || "").trim().toLowerCase())
+  .filter(Boolean);
 
 export function splitBilingualWikiQuery(rawQuery = "") {
   const text = String(rawQuery || "").trim();
@@ -153,13 +161,26 @@ export function splitBilingualWikiQuery(rawQuery = "") {
   return { zhQuery, enQuery };
 }
 
-export function isUnrelatedDisasterTitle(title = "", rawQuery = "") {
-  const t = String(title || "").trim();
-  if (!t) return false;
-  if (!WIKI_DISASTER_ZH_RE.test(t) && !WIKI_DISASTER_EN_RE.test(t)) return false;
-  const q = String(rawQuery || "").trim();
-  if (q && (WIKI_DISASTER_ZH_RE.test(q) || WIKI_DISASTER_EN_RE.test(q))) return false;
-  return true;
+export function isExcludedWikiPage(page, rawQuery = "") {
+  if (!page || typeof page !== "object") return false;
+  const pprops = page.pageprops;
+  if (pprops && typeof pprops === "object") {
+    for (const k of WIKI_EXCLUDED_PAGEPROPS) {
+      if (Object.prototype.hasOwnProperty.call(pprops, k)) return true;
+    }
+  }
+  const cats = Array.isArray(page.categories) ? page.categories : [];
+  if (cats.length && WIKI_EXCLUDED_CATEGORIES.length) {
+    const qLow = String(rawQuery || "").trim().toLowerCase();
+    for (const item of cats) {
+      const cTitle = String(typeof item === "string" ? item : item?.title || "").trim().toLowerCase();
+      if (!cTitle) continue;
+      for (const excl of WIKI_EXCLUDED_CATEGORIES) {
+        if (cTitle.includes(excl) && (!qLow || !qLow.includes(excl))) return true;
+      }
+    }
+  }
+  return false;
 }
 
 function wikiTitleOverlapScore(title = "", query = "") {
@@ -197,7 +218,7 @@ export function selectBestWikiPage(
     if (!page || typeof page !== "object" || "missing" in page) continue;
     const title = String(page.title || "").trim();
     if (!title) continue;
-    if (mode !== "curated" && isUnrelatedDisasterTitle(title, rawQuery)) continue;
+    if (mode !== "curated" && isExcludedWikiPage(page, rawQuery)) continue;
 
     const c0 = Array.isArray(page.coordinates) && page.coordinates.length ? page.coordinates[0] : null;
     const pLat = c0 !== null ? Number(c0.lat) : NaN;
@@ -286,9 +307,12 @@ export async function fetchClientWikiKnowledgeCard({
     const base = `https://${lang}.wikipedia.org/w/api.php`;
     const qs = new URLSearchParams({
       action: "query",
-      prop: "extracts|pageimages|info|coordinates",
+      prop: "extracts|pageimages|info|coordinates|categories|pageprops",
       colimit: "max",
       coprimary: "primary",
+      cllimit: "max",
+      clshow: "!hidden",
+      ppprop: "disambiguation",
       exintro: "1",
       explaintext: "1",
       exsentences: "3",

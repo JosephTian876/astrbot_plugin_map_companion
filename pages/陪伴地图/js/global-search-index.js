@@ -61,6 +61,17 @@ export const SETTINGS_SEARCH_REGISTRY = Object.freeze([
     ],
   },
   {
+    id: "setting:weather_sync_mode",
+    targetId: "settings-weather-sync-mode",
+    icon: "🌦️",
+    title: "天气同步策略与实况诊断（陪伴小屋 ↔ 地图）",
+    subtitle: "自动匹配同城陪伴天气 / 始终跟随陪伴小屋天气 / 独立免费 Open-Meteo 实况 + 一键测试同步",
+    keywords: [
+      "天气同步", "陪伴天气", "同步小屋天气", "天气不更新", "天气不同步", "调天气", "天气设置",
+      "实况天气", "高德天气", "免费天气", "open_meteo", "weather_sync_mode", "follow_companion", "auto_match",
+    ],
+  },
+  {
     id: "setting:theme",
     targetId: "settings-theme-grid",
     title: "6 套官方美术主题外观",

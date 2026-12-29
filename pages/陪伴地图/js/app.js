@@ -53,6 +53,7 @@ class MapCompanionApp {
       onOpenCottageAuth: () => this.openCottageAuthorization(),
       onSyncLinkage: () => this.syncCompanionLinkageNow(),
       onApplyLinkagePreset: (preset) => this.applyLinkagePresetNow(preset),
+      onOpenWeatherSettings: () => this.openSettingsSection("settings-weather-sync-section"),
     });
 
     this.ui._photoPinAppRef = this; this.mobileUx = null; this._mobileUxPromise = null;
@@ -799,6 +800,11 @@ class MapCompanionApp {
       else if ((e.key === "r" || e.key === "R") && store.state.activeView === "scene") { e.preventDefault(); this.customSceneArt?.open?.(); }
     });
   }
+  openSettingsSection(sectionId = null) {
+    if (store.state.scope === "group" && sectionId === "settings-weather-sync-section") return Promise.resolve(null);
+    return this.ensureSettingsMedia().then((m) => m?.openSettingsModal?.(this, sectionId));
+  }
+
   openCottageAuthorization() {
     void import("./linkage-diagnostics.js?v=1.3.2").then((m) => m.openCottageAuthAction(this, store));
   }

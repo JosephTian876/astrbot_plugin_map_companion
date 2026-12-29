@@ -186,6 +186,9 @@ _SYNC_IO_HELPER_TAILS = frozenset(
         "arrival_log",
         "_resolve_upstream",
         "_public_config",
+        "get_laya_decision_port",
+        "_resolve_laya_decision_port",
+        "_window_target",
     }
 )
 
@@ -676,3 +679,70 @@ def test_dark_style_strips_wood_pattern_and_sets_road_label_spacing(tmp_path: Pa
         assert custom_layout["text-padding"] == 8
     finally:
         svc.close()
+
+
+def test_event_broadcast_and_sanitize_zero_sync_sqlite_on_event_loop(tmp_path: Path) -> None:
+    """Event emission, weather sync broadcast, and group sanitization must NEVER execute SQLite get_place on the asyncio loop."""
+    import threading
+    from unittest.mock import AsyncMock, patch
+    from core.world_models import PlaceNode
+
+    async def _run() -> None:
+        svc = MapCompanionService(
+            plugin_root=PLUGIN_ROOT,
+            data_dir=tmp_path / "loop_sqlite_guard",
+            offline_weather_only=True,
+            config={"enable_online_routing": False},
+        )
+        try:
+            rid, world, _, place = svc.resolve_active_context()
+            wish = PlaceNode(
+                place_id="p_wish_loop_guard",
+                world_id=world.world_id,
+                name="秘密花园",
+                city="秘密城",
+                kind="wishlist",
+                lat=35.68,
+                lng=139.76,
+            )
+            svc.storage.upsert_place(wish)
+
+            loop_tid = threading.get_ident()
+            hits: list[tuple[str, str]] = []
+            orig_get_place = svc.storage.get_place
+
+            def _guarded_get_place(wid: str, pid: str):
+                if threading.get_ident() == loop_tid:
+                    hits.append((wid, pid))
+                return orig_get_place(wid, pid)
+
+            with (
+                patch.object(svc.storage, "get_place", side_effect=_guarded_get_place),
+                patch.object(svc.weather_service, "_fetch_open_meteo_coalesced", AsyncMock(return_value=(None, 0.0))),
+            ):
+                await svc.sync_weather_now(role_id=rid, scope="private")
+                await svc.broadcast_event(
+                    "scene_update",
+                    {"world_id": world.world_id, "role_id": rid, "presence": {"world_id": world.world_id, "current_place_id": place.place_id}},
+                )
+                svc._schedule_broadcast(
+                    "presence_tick",
+                    {"world_id": world.world_id, "role_id": rid, "presence": {"world_id": world.world_id, "current_place_id": wish.place_id}},
+                )
+                svc.publish_sse_event(
+                    "presence_updated",
+                    {"world_id": world.world_id, "role_id": rid, "presence": {"world_id": world.world_id, "current_place_id": place.place_id}},
+                )
+                sanitized = svc.sanitize_event_for_scope(
+                    "presence_updated",
+                    {"world_id": world.world_id, "presence": {"world_id": world.world_id, "current_place_id": wish.place_id}},
+                    scope_kind="group",
+                )
+                assert sanitized is not None and sanitized["presence"]["current_place_id"] == ""
+                await asyncio.sleep(0)
+
+            assert hits == [], f"Sync storage.get_place executed on asyncio event loop: {hits}"
+        finally:
+            svc.close()
+
+    asyncio.run(_run())

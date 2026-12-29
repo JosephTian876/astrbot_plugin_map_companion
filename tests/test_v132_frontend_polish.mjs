@@ -306,13 +306,14 @@ test("v1.3.2 P0 auth fix: openCottageAuthAction imports navigateToCottage from e
   });
   assert.ok(toasts.some((x) => x.m.includes("7.6.x")), "Toast should include official 7.6.x helpful tip");
 
-  // 3. Pure-QQ 4-core alignment: 4 core caps without device_context.read => green full!
+  // 3. Pure-QQ 4-core alignment: 4 core caps + confirmed room_sync receipt (revision > 0) => green full!
   const qqDiag = resolveLinkageDiagnostics({
     companion_connected: true,
     companion_permissions: {
       bound: true,
       granted: ["role_identity.read", "role_context.read", "external_state.write", "room_state.sync"],
     },
+    cottage_room_sync: { confirmed: true, confirmed_revision: 1, revision: 1, synced: true },
     scene_snapshot: { weather: { condition: "晴", temperature_c: 20, source: "host:qweather" } },
     config: { ui_theme_configured: "auto_follow_cottage" },
   });
@@ -321,6 +322,20 @@ test("v1.3.2 P0 auth fix: openCottageAuthAction imports navigateToCottage from e
   assert.equal(qqDiag.coreGrantedCount, 5);
   assert.equal(qqDiag.coreTotalCount, 5);
   assert.equal(qqDiag.items.find((i) => i.id === "device_location")?.optional, true);
+
+  // 3b. Honest room_sync: granted capability with revision=0 / no receipt MUST NOT fake green!
+  const unconfirmedRoomDiag = resolveLinkageDiagnostics({
+    companion_connected: true,
+    companion_permissions: {
+      bound: true,
+      granted: ["role_identity.read", "role_context.read", "external_state.write", "room_state.sync"],
+    },
+    cottage_room_sync: { confirmed: false, confirmed_revision: 0, revision: 0, synced: false },
+    scene_snapshot: { weather: { condition: "晴", temperature_c: 20, source: "host:qweather" } },
+    config: { ui_theme_configured: "auto_follow_cottage" },
+  });
+  assert.equal(unconfirmedRoomDiag.items.find((i) => i.id === "room_sync")?.ok, false);
+  assert.match(unconfirmedRoomDiag.items.find((i) => i.id === "room_sync")?.detail || "", /等待小屋回执/);
 
   // 4. Pending authorization popover renders collapsible 30s guide with official 7.6.x workaround
   const prevDoc = globalThis.document;

@@ -1,4 +1,4 @@
-import{a as t}from"./chunk-CN3TIQQK.js?v=1.3.2";var n={};t(n,{SETTINGS_MODAL_MARKUP:()=>e});var e=`    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+import{a as t}from"./chunk-LKEKHXIS.js?v=1.3.2";var n={};t(n,{SETTINGS_MODAL_MARKUP:()=>e});var e=`    <div class="mc-modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="mc-modal mc-modal-card mc-modal-wide">
         <div class="mc-modal-head mc-modal-header">
           <h2 id="settings-title">\u2699\uFE0F \u5916\u89C2\u4E3B\u9898\u3001\u5730\u56FE\u6A21\u5F0F\u4E0E\u4E2A\u6027\u8BBE\u7F6E</h2>
@@ -16,6 +16,36 @@ import{a as t}from"./chunk-CN3TIQQK.js?v=1.3.2";var n={};t(n,{SETTINGS_MODAL_MAR
                 <strong>\u{1F9E9} \u62D3\u5C55\u5305\u4E2D\u5FC3</strong>
                 <span>\u53EF\u9009\u79BB\u7EBF\u5730\u56FE\u4E0E\u8DEF\u7F51\u62D3\u5C55\u5305 \xB7 \u65AD\u70B9\u7EED\u4F20 &amp; \u79BB\u7EBF\u5BFC\u5165</span>
               </button>
+            </div>
+            <!-- \u{1F326}\uFE0F \u5929\u6C14\u540C\u6B65\u4E0E\u5B9E\u51B5\u8BCA\u65AD\uFF08\u966A\u4F34\u5C0F\u5C4B \u2194 \u5730\u56FE \xB7 \u4E00\u773C\u53EF\u89C1\u6781\u7B80\u5165\u53E3\uFF09 -->
+            <div class="mc-fuse-card" id="settings-weather-sync-section">
+              <div class="mc-fuse-head">
+                <span>\u{1F326}\uFE0F \u5929\u6C14\u540C\u6B65\u4E0E\u5B9E\u51B5\u8BCA\u65AD\uFF08\u966A\u4F34\u5C0F\u5C4B \u2194 \u5730\u56FE\uFF09</span>
+                <span class="mc-badge" id="settings-weather-sync-badge">\u68C0\u6D4B\u4E2D\u2026</span>
+              </div>
+              <div class="mc-weather-sync-summary" id="settings-weather-sync-summary">\u6B63\u5728\u8BFB\u53D6\u5730\u56FE\u5F53\u524D\u5B9E\u51B5\u4E0E\u966A\u4F34\u5C0F\u5C4B\u5929\u6C14\u5FEB\u7167\u2026</div>
+              <div class="mc-weather-sync-diag" id="settings-weather-sync-diagnosis" role="status"></div>
+              <div class="mc-field">
+                <label class="mc-label" for="settings-weather-sync-mode">\u5929\u6C14\u540C\u6B65\u7B56\u7565\uFF08\u968F\u65F6\u5207\u6362\uFF0C\u65E0\u9700\u914D\u7F6E\u5BC6\u94A5\uFF09</label>
+                <select class="mc-select" id="settings-weather-sync-mode">
+                  <option value="auto_match">\u81EA\u52A8\u5339\u914D\uFF08\u63A8\u8350 \xB7 \u540C\u57CE\u590D\u7528\u966A\u4F34\u5C0F\u5C4B\u5929\u6C14\uFF0C\u5F02\u5730\u81EA\u52A8\u62C9\u53D6\u5F53\u5730\u514D\u8D39\u5B9E\u51B5\uFF09</option>
+                  <option value="follow_companion">\u59CB\u7EC8\u8DDF\u968F\u966A\u4F34\u5C0F\u5C4B\u5929\u6C14\uFF08\u65E0\u89C6\u57CE\u5E02\u540D\u5DEE\u5F02\uFF0C\u5B8C\u5168\u4E0E\u966A\u4F34\u804A\u5929\u5929\u6C14\u4FDD\u6301\u4E00\u81F4\uFF09</option>
+                  <option value="open_meteo_only">\u72EC\u7ACB\u514D\u8D39\u5B9E\u51B5\u5929\u6C14\uFF08\u59CB\u7EC8\u6309\u5730\u56FE\u5750\u6807\u62C9\u53D6 Open-Meteo \u516C\u5F00\u5B9E\u51B5\uFF0C\u514D\u9AD8\u5FB7\u5BC6\u94A5\uFF09</option>
+                </select>
+              </div>
+              <div class="mc-action-row mc-weather-sync-actions">
+                <button type="button" class="mc-btn mc-btn-sm mc-btn-primary" id="btn-sync-weather-now">\u{1F504} \u7ACB\u5373\u540C\u6B65\u5E76\u6D4B\u8BD5\u5929\u6C14</button>
+                <button type="button" class="mc-btn mc-btn-sm" id="btn-weather-follow-companion" hidden>\u2728 \u4E00\u952E\u8DDF\u968F\u966A\u4F34\u5929\u6C14</button>
+                <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-weather-open-cottage">\u{1F3E1} \u524D\u5F80\u966A\u4F34\u5C0F\u5C4B\u8C03\u5929\u6C14 \u2192</button>
+              </div>
+              <details class="mc-auth-guide-details mc-weather-guide-details" id="settings-weather-sync-guide">
+                <summary class="mc-auth-guide-summary">\u{1F4D6} \u5929\u6C14\u5728\u54EA\u91CC\u8C03\uFF1F\u4E3A\u4EC0\u4E48\u6709\u65F6\u6CA1\u540C\u6B65\u8FC7\u6765\uFF1F\uFF083 \u6B65\u6392\u67E5\uFF09</summary>
+                <ol class="mc-auth-guide-steps">
+                  <li><strong>\u966A\u4F34\u5C0F\u5C4B\u4FA7</strong>\uFF1A\u5728\u966A\u4F34\u5C0F\u5C4B\u300C\u611F\u77E5 \u2192 \u5929\u6C14\u300D\u8BBE\u7F6E\u5929\u6C14\u6E90\uFF08\u548C\u98CE / \u9AD8\u5FB7 / \u514D\u8D39 Open-Meteo\uFF09\uFF0C\u5E76\u5728\u300C\u884C\u52A8 \u2192 \u5916\u90E8\u63D2\u4EF6\u6388\u6743 \u2192 \u966A\u4F34\u5730\u56FE\u300D\u5F00\u542F <code>role_context.read</code>\uFF08\u8BFB\u53D6\u4E0A\u4E0B\u6587\uFF09\u3002</li>
+                  <li><strong>\u57CE\u5E02\u4E0D\u4E00\u81F4\u4E5F\u80FD\u540C\u6B65</strong>\uFF1A\u82E5\u5730\u56FE\u89D2\u8272\u6B63\u5728\u5916\u5730\u65C5\u884C\u3001\u6216\u4E24\u8FB9\u7684\u57CE\u5E02\u5199\u6CD5\u4E0D\u540C\uFF08\u5982 <code>\u6D59\u6C5F\u7701\u676D\u5DDE\u5E02\u897F\u6E56\u533A</code> \u4E0E <code>\u676D\u5DDE</code>\uFF09\uFF0C\u4E0A\u65B9\u5DF2\u81EA\u52A8\u8BC6\u522B\u5E38\u89C1\u7701\u5E02\u533A\uFF1B\u82E5\u4F60\u5E0C\u671B\u65E0\u89C6\u57CE\u5E02\u5DEE\u5F02\uFF0C\u76F4\u63A5\u9009 <strong>\u300C\u59CB\u7EC8\u8DDF\u968F\u966A\u4F34\u5C0F\u5C4B\u5929\u6C14\u300D</strong> \u6216\u70B9 <strong>\u300C\u4E00\u952E\u8DDF\u968F\u966A\u4F34\u5929\u6C14\u300D</strong>\u3002</li>
+                  <li><strong>\u514D\u5BC6\u94A5\u515C\u5E95</strong>\uFF1A\u5373\u4F7F\u672A\u586B\u5199\u9AD8\u5FB7\u6216\u548C\u98CE\u5BC6\u94A5\uFF0C\u966A\u4F34\u5730\u56FE\u4E5F\u4F1A\u81EA\u52A8\u4ECE\u514D\u8D39\u7684 <strong>Open-Meteo</strong> \u516C\u5F00\u6E90\u83B7\u53D6\u5B9E\u65F6\u6E29\u5EA6\u4E0E\u5929\u6C14\uFF0C\u5E76\u56DE\u5199\u7ED3\u6784\u5316\u5B9E\u51B5\u7ED9\u966A\u4F34\u4E3B\u63D2\u4EF6\u3002</li>
+                </ol>
+              </details>
             </div>
             <div class="mc-field">
               <span class="mc-label">6 \u5957\u5B98\u65B9\u4E3B\u9898\uFF08\u4E0E\u966A\u4F34\u5C0F\u5C4B\u5B8C\u5168\u540C\u6E90\uFF0C\u5B9E\u65F6\u540C\u6B65 3D \u5730\u56FE\u3001\u5BA4\u5185\u7A7A\u95F4\u4E0E\u573A\u666F\u821E\u53F0\uFF09</span>

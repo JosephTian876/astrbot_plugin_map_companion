@@ -164,8 +164,15 @@ class _MockCepV1Host:
         self.calls.append(("get_companion_snapshot", {"user_id": user_id, "role_id": role_id}))
         return dict(self.snapshot)
 
-    def emit(self, topic: str, payload: dict[str, Any]) -> list[Any]:
-        return [fn(payload) for fn in self.handlers.get(topic, [])]
+    async def emit(self, topic: str, payload: dict[str, Any]) -> list[Any]:
+        import inspect
+        out: list[Any] = []
+        for fn in self.handlers.get(topic, []):
+            res = fn(payload)
+            if inspect.isawaitable(res):
+                res = await res
+            out.append(res)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -424,7 +431,7 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
                 "end_at": (now + timedelta(minutes=60)).isoformat(timespec="seconds"),
                 "presence": "书房整理中",
             }
-            host.emit(
+            await host.emit(
                 "role.state_changed",
                 {
                     "kind": "role_state",
@@ -461,7 +468,7 @@ async def test_cep_v1_bootstrap_sync_role_alias_and_autonomous_suppression() -> 
             ev_start_dt = min(ev_end_dt - timedelta(minutes=10), now + timedelta(hours=3))
             new_ev_start = ev_start_dt.isoformat(timespec="seconds")
             new_ev_end = ev_end_dt.isoformat(timespec="seconds")
-            host.emit(
+            await host.emit(
                 "role.state_changed",
                 {
                     "kind": "schedule",
@@ -551,7 +558,8 @@ async def test_weather_preserves_observation_until_its_actual_expiry(tmp_path: P
         assert recovered.source == "open-meteo" and warm.weather_code == sync.weather_code == 67
         assert warm.fetched_at == recovered.fetched_at == sync.fetched_at
         assert warm.adverse_level == sync.adverse_level == recovered.adverse_level and warm.wind_kph == 0
-        assert (await service.get_weather(**opts, now_utc=now + timedelta(minutes=4), force_refresh=True)).source == "fallback"
+        stale = await service.get_weather(**opts, now_utc=now + timedelta(minutes=4), force_refresh=True)
+        assert stale.source == "open-meteo:stale_cache" and stale.weather_code == 67 and stale.fetched_at == recovered.fetched_at
         assert fake.await_count == 3
 
     service = WeatherService(ttl_seconds=12 * 3600)

@@ -3,7 +3,7 @@
  */
 
 import { roleMonogram } from "./avatar-state.js";
-import { closeQuickChat, toggleQuickChat } from "./quick-chat-slot.js";
+import { closeQuickChat } from "./quick-chat-slot.js";
 import { mergeMemories } from "./memory-records.js";
 import { resolveUserFocusLatLng, safeStorageRemove, store } from "./state-store.js";
 import { resolveTransitModeMeta } from "./transit-progress.js";
@@ -14,6 +14,12 @@ import { applySidebarDualTab, formatUnifiedTemp } from "./linkage-core.js";
 import { handleLazyChunkError } from "./lazy-chunk-recovery.js";
 
 function esc(str) { return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+function setHtmlBySig(el, sig, build) {
+  if (!el || el.dataset?.sig === sig) return false;
+  if (el.dataset) el.dataset.sig = sig;
+  el.innerHTML = build();
+  return true;
+}
 function quickPhotoSrc(pin) {
   if (!pin || typeof pin !== "object") return "";
   if (typeof window !== "undefined" && window.MapCompanionPhotoHydrator?.resolvePhotoSrc) return window.MapCompanionPhotoHydrator.resolvePhotoSrc(pin, apiClient);
@@ -41,9 +47,11 @@ export class UiPanels {
       onOpenCottageAuth: () => this.callbacks.onOpenCottageAuth?.(),
       onSyncLinkage: () => this.callbacks.onSyncLinkage?.(),
       onApplyLinkagePreset: (preset) => this.callbacks.onApplyLinkagePreset?.(preset),
+      onOpenWeatherSettings: () => this.callbacks.onOpenWeatherSettings?.(),
     });
     this._initMobileSheetGesture();
     this._bindStaticModals();
+    this._bindSidebarDelegation();
     this._sidebarTab = "routes"; this._sidebarTabManual = false; this._itineraryLegs = [];
     document.querySelectorAll?.("[data-sidebar-tab]")?.forEach?.((b) => b.addEventListener("click", () => this.setSidebarTab(b.getAttribute("data-sidebar-tab"), { isManual: true })));
   }
@@ -223,6 +231,62 @@ export class UiPanels {
     });
   }
 
+  _bindSidebarDelegation() {
+    if (typeof document === "undefined") return;
+    const on = (id, fn) => {
+      const el = document.getElementById(id);
+      if (el && !el._mcDelegated) { el._mcDelegated = true; fn(el); }
+    };
+    on("sidebar-dest-list", (el) => {
+      el.addEventListener("click", (ev) => {
+        const tb = ev.target?.closest?.("[data-travel-to]");
+        if (tb && el.contains?.(tb)) { this.callbacks.onStartTravel?.(tb.getAttribute("data-travel-to"), tb.getAttribute("data-travel-mode")); return; }
+        const qb = ev.target?.closest?.("[data-queue-next]");
+        if (qb && el.contains?.(qb)) {
+          const pid = qb.getAttribute("data-queue-next"), qid = this._renderedQueuedNextId || null;
+          this.callbacks.onQueueNextStop?.(qid === pid ? null : pid, { clear: qid === pid, selection: this._renderedDestSelection || stopSelection(this.state || {}) });
+        }
+      });
+      el.addEventListener("mouseover", (ev) => {
+        const row = ev.target?.closest?.("[data-hover-route]");
+        const pid = row && el.contains?.(row) ? row.getAttribute("data-hover-route") : null;
+        if (pid !== this._hoveredDestPlaceId) { this._hoveredDestPlaceId = pid; this.callbacks.onHoverRoute?.(pid); }
+      });
+      el.addEventListener("mouseleave", () => {
+        if (this._hoveredDestPlaceId !== null) { this._hoveredDestPlaceId = null; this.callbacks.onHoverRoute?.(null); }
+      });
+    });
+    on("sidebar-timeline-list", (el) => {
+      el.addEventListener("click", (ev) => {
+        const pb = ev.target?.closest?.("[data-timeline-postcard-idx]");
+        if (pb && el.contains?.(pb)) {
+          ev.stopPropagation?.();
+          const entry = this._renderedTimelineItems?.[Number(pb.getAttribute("data-timeline-postcard-idx"))];
+          if (entry && (!this._renderedTimelineTarget || this._renderedTimelineTarget === store.target)) this.callbacks.onOpenTimelinePostcard?.(entry);
+          return;
+        }
+        const fb = ev.target?.closest?.("[data-focus-place]");
+        const pid = fb && el.contains?.(fb) ? fb.getAttribute("data-focus-place") : "";
+        if (pid) this.callbacks.onFocusPlaceId?.(pid);
+      });
+    });
+    on("sidebar-photo-strip", (el) => {
+      el.addEventListener("click", (ev) => {
+        const pb = ev.target?.closest?.("[data-pin-id]");
+        const pin = pb && el.contains?.(pb) ? (this._renderedPhotoPins || []).find((x) => x.pin_id === pb.getAttribute("data-pin-id")) : null;
+        if (pin) this.openPhotoLightbox(pin);
+      });
+      el.addEventListener("error", (ev) => { if (ev.target?.classList?.contains?.("mc-polaroid-img")) ev.target.hidden = true; }, true);
+    });
+    on("sidebar-memory-list", (el) => {
+      el.addEventListener("click", (ev) => {
+        const cb = ev.target?.closest?.("[data-mem-idx]");
+        const item = cb && el.contains?.(cb) ? this._renderedMemories?.[Number(cb.getAttribute("data-mem-idx"))] : null;
+        if (item) this.callbacks.onOpenMemoryDetail?.(item);
+      });
+    });
+  }
+
   _initMobileSheetGesture() {
     const sheet = document.getElementById("mobile-sheet"), handle = document.getElementById("mobile-sheet-handle");
     if (!sheet || !handle) return;
@@ -274,26 +338,27 @@ export class UiPanels {
     };
     setText("sidebar-place-line", `${snap.place_name || ""}${snap.room_name ? ` · ${snap.room_name}` : ""}`);
     setText("sidebar-status-quote", snap.status_line || snap.activity || "");
+    this._renderTransitBox(snap, setText);
+  }
+
+  _renderTransitBox(snap, setText) {
     const transitBox = document.getElementById("sidebar-transit-box");
-    const transit = snap.transit;
-    if (transitBox) {
-      const inTransit = Boolean(transit && (snap.status === "commuting" || snap.status === "in_transit"));
-      transitBox.hidden = !inTransit;
-      if (inTransit) {
-        const prog = formatJourneyProgress(transit);
-        const pct = Math.round(prog.pct * 100);
-        const modeLbl = MODE_LABELS[transit.mode] || resolveTransitModeMeta(transit.active_leg_mode || transit.mode).label || "通勤";
-        const etaMins = Number.isFinite(Number(transit.eta_minutes)) ? Math.max(0, Math.round(Number(transit.eta_minutes))) : null;
-        const hudEtaText = etaMins !== null ? `${modeLbl} · 预计 ${etaMins} 分钟 · ${pct}%` : `${modeLbl} · ${prog.pillText || `${pct}%`}`;
-        setText("sidebar-transit-label", `${modeLbl}前往 ${transit.to_place_name || "下一站"}`);
-        setText("sidebar-transit-eta", prog.pillText || `${pct}%`);
-        const fill = document.getElementById("sidebar-transit-progress");
-        if (fill) fill.style.width = `${pct}%`;
-        const hFill = document.getElementById("hud-travel-eta-fill"); if (hFill) hFill.style.width = `${pct}%`;
-        const hArc = document.getElementById("hud-travel-eta-arc-fg"); if (hArc) hArc.setAttribute("stroke-dashoffset", (87.96 * (1 - pct / 100)).toFixed(2));
-        setText("hud-travel-eta-pct", `${pct}%`); setText("hud-travel-eta-text", hudEtaText);
-      }
-    }
+    const transit = snap?.transit;
+    if (!transitBox) return;
+    const inTransit = Boolean(transit && (snap.status === "commuting" || snap.status === "in_transit"));
+    transitBox.hidden = !inTransit;
+    if (!inTransit) return;
+    const prog = formatJourneyProgress(transit);
+    const pct = Math.round(prog.pct * 100);
+    const modeLbl = MODE_LABELS[transit.mode] || resolveTransitModeMeta(transit.active_leg_mode || transit.mode).label || "通勤";
+    const etaMins = Number.isFinite(Number(transit.eta_minutes)) ? Math.max(0, Math.round(Number(transit.eta_minutes))) : null;
+    const hudEtaText = etaMins !== null ? `${modeLbl} · 预计 ${etaMins} 分钟 · ${pct}%` : `${modeLbl} · ${prog.pillText || `${pct}%`}`;
+    setText("sidebar-transit-label", `${modeLbl}前往 ${transit.to_place_name || "下一站"}`);
+    setText("sidebar-transit-eta", prog.pillText || `${pct}%`);
+    const fill = document.getElementById("sidebar-transit-progress"); if (fill) fill.style.width = `${pct}%`;
+    const hFill = document.getElementById("hud-travel-eta-fill"); if (hFill) hFill.style.width = `${pct}%`;
+    const hArc = document.getElementById("hud-travel-eta-arc-fg"); if (hArc) hArc.setAttribute("stroke-dashoffset", (87.96 * (1 - pct / 100)).toFixed(2));
+    setText("hud-travel-eta-pct", `${pct}%`); setText("hud-travel-eta-text", hudEtaText);
   }
 
   _syncBrandIconDom(src) {
@@ -422,176 +487,102 @@ export class UiPanels {
 
         const chipsEl = document.getElementById("sidebar-user-hud-chips");
         if (chipsEl) {
-          const badges = Array.isArray(liveCtx?.hud_badges) ? liveCtx.hud_badges : [];
-          chipsEl.innerHTML = badges
-            .slice(0, 4)
-            .map((b) => `<span class="mc-user-hud-chip">${esc(b.icon || "•")} ${esc(b.label || "")}</span>`)
-            .join("");
+          const badges = Array.isArray(liveCtx?.hud_badges) ? liveCtx.hud_badges.slice(0, 4) : [];
+          setHtmlBySig(chipsEl, badges.map((b) => `${b.icon || ""}:${b.label || ""}`).join("|"), () =>
+            badges.map((b) => `<span class="mc-user-hud-chip">${esc(b.icon || "•")} ${esc(b.label || "")}</span>`).join("")
+          );
           chipsEl.hidden = badges.length === 0;
         }
       }
     }
 
     // 通勤进度栏（清晰区分多日行进进度与路线预估）
-    const transitBox = document.getElementById("sidebar-transit-box");
-    const transit = snap.transit;
-    if (transitBox) {
-      const inTransit = Boolean(transit && (snap.status === "commuting" || snap.status === "in_transit"));
-      transitBox.hidden = !inTransit;
-      if (inTransit) {
-        const prog = formatJourneyProgress(transit);
-        const pct = Math.round(prog.pct * 100);
-        const modeLbl = MODE_LABELS[transit.mode] || resolveTransitModeMeta(transit.active_leg_mode || transit.mode).label || "通勤";
-        const etaMins = Number.isFinite(Number(transit.eta_minutes)) ? Math.max(0, Math.round(Number(transit.eta_minutes))) : null;
-        const hudEtaText = etaMins !== null ? `${modeLbl} · 预计 ${etaMins} 分钟 · ${pct}%` : `${modeLbl} · ${prog.pillText || `${pct}%`}`;
-        setText(
-          "sidebar-transit-label",
-          `${modeLbl}前往 ${transit.to_place_name || "下一站"}`
-        );
-        setText("sidebar-transit-eta", prog.pillText || `${pct}%`);
-        const fill = document.getElementById("sidebar-transit-progress");
-        if (fill) fill.style.width = `${pct}%`;
-        const hFill = document.getElementById("hud-travel-eta-fill"); if (hFill) hFill.style.width = `${pct}%`;
-        const hArc = document.getElementById("hud-travel-eta-arc-fg"); if (hArc) hArc.setAttribute("stroke-dashoffset", (87.96 * (1 - pct / 100)).toFixed(2));
-        setText("hud-travel-eta-pct", `${pct}%`); setText("hud-travel-eta-text", hudEtaText);
-      }
-    }
+    this._renderTransitBox(snap, setText);
     renderJourneyStatusAndQueue(state, this.callbacks);
 
-    // 下一站出行列表（支持立即出发 + 预约下一站）
+    this._bindSidebarDelegation();
     const destList = document.getElementById("sidebar-dest-list");
     const edgeCount = document.getElementById("sidebar-edge-count");
     const outgoing = this._collectDestinations(state, snap.place_id);
     const selection = stopSelection(state);
     const queuedNextId = selection.expected_next_place_id;
+    this._renderedQueuedNextId = queuedNextId;
+    this._renderedDestSelection = selection;
     if (edgeCount) {
       edgeCount.textContent = String(outgoing.length);
       edgeCount.setAttribute?.("aria-label", `${outgoing.length} 条路线`);
       edgeCount.title = `${outgoing.length} 条可选路线`;
     }
     if (destList) {
-      if (!outgoing.length) {
-        destList.innerHTML = `<p class="mc-hint">当前地点暂无预设路线，可在「工坊」中自由连接或新增地点。</p>`;
-      } else {
-        destList.innerHTML = outgoing
-          .slice(0, 6)
-          .map((item) => {
+      const shownDest = outgoing.slice(0, 6);
+      const destSig = shownDest.map((it) => `${it.place.place_id}|${it.place.name}|${it.label || ""}|${it.mode || ""}|${it.duration_min || 10}|${isPlaceUndiscovered(it.place, state.world, state.showFog !== false) ? 1 : 0}|${queuedNextId === it.place.place_id ? 1 : 0}`).join(";") || "empty";
+      setHtmlBySig(destList, destSig, () => !shownDest.length
+        ? `<p class="mc-hint">当前地点暂无预设路线，可在「工坊」中自由连接或新增地点。</p>`
+        : shownDest.map((item) => {
             const isQueued = queuedNextId === item.place.place_id;
             const isFog = isPlaceUndiscovered(item.place, state.world, state.showFog !== false);
-            return `
-            <div class="mc-dest-item" data-hover-route="${esc(item.place.place_id)}">
-              <div class="mc-dest-info">
-                <div class="mc-dest-name">${esc(item.place.name.replace(/\s*\([^)]*\)/g, ""))}${isFog ? ` <span class="mc-badge">未访</span>` : ""}</div>
-                <div class="mc-dest-meta" title="${esc(`${item.label || MODE_LABELS[item.mode] || "前往"} · ${formatRouteDurationZh(item.duration_min || 10)}`)}"><span class="mc-dest-meta-label">${esc(item.label || MODE_LABELS[item.mode] || "前往")}</span><span class="mc-dest-meta-sep" aria-hidden="true">·</span><span class="mc-dest-duration">${esc(formatRouteDurationZh(item.duration_min || 10))}</span></div>
-              </div>
-              <div class="mc-dest-actions">
-                <button type="button" class="mc-btn mc-btn-sm ${isQueued ? "mc-btn-primary" : "mc-btn-ghost"}" data-queue-next="${esc(item.place.place_id)}" title="预约为抵达后的下一站">${isQueued ? "已预约" : "预约"}</button>
-                <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" data-travel-to="${esc(item.place.place_id)}" data-travel-mode="${esc(item.mode || "walk")}">出发</button>
-              </div>
-            </div>
-          `;
-          })
-          .join("");
-        destList.querySelectorAll("[data-hover-route]").forEach((row) => {
-          row.addEventListener("mouseenter", () => this.callbacks.onHoverRoute?.(row.getAttribute("data-hover-route")));
-          row.addEventListener("mouseleave", () => this.callbacks.onHoverRoute?.(null));
-        });
-        destList.querySelectorAll("[data-travel-to]").forEach((btn) => {
-          btn.addEventListener("click", () => this.callbacks.onStartTravel?.(btn.getAttribute("data-travel-to"), btn.getAttribute("data-travel-mode")));
-        });
-        destList.querySelectorAll("[data-queue-next]").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const pid = btn.getAttribute("data-queue-next");
-            if (btn.isConnected) this.callbacks.onQueueNextStop?.(queuedNextId === pid ? null : pid, { clear: queuedNextId === pid, selection });
-          });
-        });
-      }
+            return `<div class="mc-dest-item" data-hover-route="${esc(item.place.place_id)}"><div class="mc-dest-info"><div class="mc-dest-name">${esc(item.place.name.replace(/\s*\([^)]*\)/g, ""))}${isFog ? ` <span class="mc-badge">未访</span>` : ""}</div><div class="mc-dest-meta" title="${esc(`${item.label || MODE_LABELS[item.mode] || "前往"} · ${formatRouteDurationZh(item.duration_min || 10)}`)}"><span class="mc-dest-meta-label">${esc(item.label || MODE_LABELS[item.mode] || "前往")}</span><span class="mc-dest-meta-sep" aria-hidden="true">·</span><span class="mc-dest-duration">${esc(formatRouteDurationZh(item.duration_min || 10))}</span></div></div><div class="mc-dest-actions"><button type="button" class="mc-btn mc-btn-sm ${isQueued ? "mc-btn-primary" : "mc-btn-ghost"}" data-queue-next="${esc(item.place.place_id)}" title="预约为抵达后的下一站">${isQueued ? "已预约" : "预约"}</button><button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" data-travel-to="${esc(item.place.place_id)}" data-travel-mode="${esc(item.mode || "walk")}">出发</button></div></div>`;
+          }).join("")
+      );
     }
 
-    // 三档通勤拟真度
     const realism = Number(state.config?.commute_realism_level ?? state.world?.realism_level ?? 1);
     document.querySelectorAll(".mc-realism-btn[data-realism]").forEach((btn) => {
       btn.classList.toggle("is-active", Number(btn.getAttribute("data-realism")) === realism);
     });
     setText("sidebar-realism-desc", REALISM_COPY[realism] || REALISM_COPY[1]);
 
-    // 昨 / 今 / 明 三日轨迹时间线
     const dayOffset = Number(state.timelineDayOffset ?? 0);
     document.querySelectorAll(".mc-day-tab[data-day]").forEach((b) => b.classList.toggle("is-active", Number(b.getAttribute("data-day")) === dayOffset));
     const tlEl = document.getElementById("sidebar-timeline-list");
     if (tlEl) {
       const items = (state.timeline || []).filter((t) => { const d = Number(t.day_offset ?? 0); return dayOffset < 0 ? d < 0 : dayOffset > 0 ? d > 0 : d === 0; });
-      if (!items.length) {
-        tlEl.innerHTML = `<p class="mc-hint">${dayOffset === 1 ? "明日行程尚未排定，可前往目标地点自动生成计划。" : "该日暂无足迹记录。"}</p>`;
-      } else {
-        tlEl.innerHTML = items
-          .map(
-            (t, idx) => `<div class="mc-timeline-row">
-              <button type="button" class="mc-timeline-item" data-focus-place="${esc(t.place_id || "")}">
-                <span class="mc-timeline-time">${esc(t.time_label || "--:--")}</span>
-                <span class="mc-timeline-body">
-                  <div class="mc-timeline-summary">${esc(t.summary || "")}</div>
-                  ${t.slice_text ? `<div class="mc-timeline-slice">${esc(t.slice_text)}</div>` : ""}
-                </span>
-              </button>
-              <button type="button" class="mc-btn mc-btn-xs mc-btn-ghost mc-timeline-postcard-btn" data-timeline-postcard-idx="${idx}" title="为这条足迹制作 3D 时光明信片" aria-label="制作 3D 时光明信片">💌</button>
-            </div>`
-          )
-          .join("");
-        tlEl.querySelectorAll("[data-focus-place]").forEach((btn) =>
-          btn.addEventListener("click", () => {
-            const pid = btn.getAttribute("data-focus-place");
-            if (pid) this.callbacks.onFocusPlaceId?.(pid);
-          })
-        );
-        const timelineTarget = store.target;
-        tlEl.querySelectorAll("[data-timeline-postcard-idx]").forEach((btn) =>
-          btn.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            const entry = items[Number(btn.getAttribute("data-timeline-postcard-idx"))];
-            if (entry && btn.isConnected && timelineTarget === store.target) this.callbacks.onOpenTimelinePostcard?.(entry);
-          })
-        );
-      }
+      this._renderedTimelineItems = items;
+      this._renderedTimelineTarget = store.target;
+      const tlSig = `${dayOffset}::${items.map((t) => `${t.place_id || ""}|${t.time_label || ""}|${t.summary || ""}|${t.slice_text || ""}`).join(";") || "empty"}`;
+      setHtmlBySig(tlEl, tlSig, () => !items.length
+        ? `<p class="mc-hint">${dayOffset === 1 ? "明日行程尚未排定，可前往目标地点自动生成计划。" : "该日暂无足迹记录。"}</p>`
+        : items.map((t, idx) => `<div class="mc-timeline-row"><button type="button" class="mc-timeline-item" data-focus-place="${esc(t.place_id || "")}"><span class="mc-timeline-time">${esc(t.time_label || "--:--")}</span><span class="mc-timeline-body"><div class="mc-timeline-summary">${esc(t.summary || "")}</div>${t.slice_text ? `<div class="mc-timeline-slice">${esc(t.slice_text)}</div>` : ""}</span></button><button type="button" class="mc-btn mc-btn-xs mc-btn-ghost mc-timeline-postcard-btn" data-timeline-postcard-idx="${idx}" title="为这条足迹制作 3D 时光明信片" aria-label="制作 3D 时光明信片">💌</button></div>`).join("")
+      );
     }
 
-    // 地点照片钉画廊（只展示真实照片，彻底杜绝空渐变色块！）
     const photoStrip = document.getElementById("sidebar-photo-strip");
     if (photoStrip) {
-      const pins = (state.photo_pins || []).filter((p) => p && (p.thumb_ref || p.data_url));
-      if (!pins.length) {
-        photoStrip.innerHTML = `<div class="mc-empty-gallery"><div class="mc-empty-gallery-icon">📷</div><p class="mc-hint">还没有真实照片钉，点「＋ 钉一张」可调用生图绘制、上传本地照片或同步陪伴生活照。</p></div>`;
-      } else {
-        photoStrip.innerHTML = pins.slice(0, 6).map((pin) => {
-          const imgSrc = quickPhotoSrc(pin);
-          const thumbBody = imgSrc ? `<img class="mc-polaroid-img" src="${esc(imgSrc)}" alt="${esc(pin.caption || "")}" />` : `<span class="mc-polaroid-fallback" aria-hidden="true">📷</span>`;
-          return `<button type="button" class="mc-polaroid-mini" data-pin-id="${esc(pin.pin_id)}"><div class="mc-polaroid-thumb">${thumbBody}<span class="mc-polaroid-date">${esc(String(pin.taken_at || "").slice(5, 10))}</span></div><div class="mc-polaroid-caption">${esc(pin.caption || "")}</div></button>`;
-        }).join("");
-        photoStrip.querySelectorAll("img.mc-polaroid-img").forEach((img) => img.addEventListener("error", () => { img.hidden = true; }, { once: true }));
-        photoStrip.querySelectorAll("[data-pin-id]").forEach((btn) => btn.addEventListener("click", () => { const p = pins.find((x) => x.pin_id === btn.getAttribute("data-pin-id")); if (p) this.openPhotoLightbox(p); }));
-      }
+      const shownPins = (state.photo_pins || []).filter((p) => p && (p.thumb_ref || p.data_url)).slice(0, 6);
+      this._renderedPhotoPins = shownPins;
+      const photoSig = shownPins.map((pin) => {
+        const src = String(quickPhotoSrc(pin) || "");
+        const srcFp = src.startsWith("data:") ? `d:${src.length}:${src.slice(0, 32)}:${src.slice(-16)}` : src;
+        return `${pin.pin_id || ""}|${srcFp}|${String(pin.taken_at || "").slice(5, 10)}|${pin.caption || ""}`;
+      }).join(";") || "empty";
+      setHtmlBySig(photoStrip, photoSig, () => !shownPins.length
+        ? `<div class="mc-empty-gallery"><div class="mc-empty-gallery-icon">📷</div><p class="mc-hint">还没有真实照片钉，点「＋ 钉一张」可调用生图绘制、上传本地照片或同步陪伴生活照。</p></div>`
+        : shownPins.map((pin) => {
+            const imgSrc = quickPhotoSrc(pin);
+            const thumbBody = imgSrc ? `<img class="mc-polaroid-img" src="${esc(imgSrc)}" alt="${esc(pin.caption || "")}" />` : `<span class="mc-polaroid-fallback" aria-hidden="true">📷</span>`;
+            return `<button type="button" class="mc-polaroid-mini" data-pin-id="${esc(pin.pin_id)}"><div class="mc-polaroid-thumb">${thumbBody}<span class="mc-polaroid-date">${esc(String(pin.taken_at || "").slice(5, 10))}</span></div><div class="mc-polaroid-caption">${esc(pin.caption || "")}</div></button>`;
+          }).join("")
+      );
     }
 
-    // 地点记忆胶囊（融合「我会牢牢记住你」实时记忆桥接 + 本地封存胶囊）
     const memList = document.getElementById("sidebar-memory-list");
     if (memList) {
-      const liveMems = state.scope === "group" ? [] : state.memory_capsules || [];
-      const mems = state.scope === "group" ? [] : mergeMemories(liveMems, state.place_memories);
-      if (!mems.length) {
-        memList.innerHTML = `<p class="mc-hint">暂未封存地点记忆。</p>`;
-      } else {
-        const shown = mems.slice(0, 5);
-        memList.innerHTML = shown.map((m, idx) => {
-          const pName = m.place_name || (state.places || []).find((p) => p.place_id === m.place_id)?.name?.replace(/\s*\([^)]*\)/g, "") || m.city || "共同记忆";
-          const mid = m.memory_id || m.id || "";
-          const hi = state.highlightedMemoryId && mid === state.highlightedMemoryId ? " is-deeplink-highlight" : "";
-          return `<button type="button" class="mc-memory-card mc-memory-card-btn${m.source === "memory_companion" ? " is-live-memory" : ""}${hi}" data-mem-idx="${idx}" data-memory-id="${esc(mid)}"><div class="mc-memory-title">${esc(m.title || "地点记忆")}</div><div class="mc-memory-text">${esc(m.summary || m.content || "")}</div><div class="mc-memory-foot"><span>${m.source === "memory_companion" ? "🧠" : "📍"} ${esc(pName)}</span><span>${esc(String(m.created_at || "").slice(0, 10))}</span></div></button>`;
-        }).join("");
-        memList.querySelectorAll("[data-mem-idx]").forEach((btn) => btn.addEventListener("click", () => {
-          const item = shown[Number(btn.getAttribute("data-mem-idx"))];
-          if (item) this.callbacks.onOpenMemoryDetail?.(item);
-        }));
-      }
+      const shown = state.scope === "group" ? [] : mergeMemories(state.memory_capsules || [], state.place_memories).slice(0, 5);
+      this._renderedMemories = shown;
+      const places = state.places || [];
+      const resolvedNames = shown.map((m) =>
+        m.place_name || places.find((p) => p.place_id === m.place_id)?.name?.replace(/\s*\([^)]*\)/g, "") || m.city || "共同记忆"
+      );
+      const memSig = `${state.scope || ""}|${state.highlightedMemoryId || ""}::${shown.map((m, idx) => `${m.memory_id || m.id || ""}|${m.source || ""}|${m.title || ""}|${m.summary || m.content || ""}|${resolvedNames[idx]}|${String(m.created_at || "").slice(0, 10)}`).join(";") || "empty"}`;
+      setHtmlBySig(memList, memSig, () => !shown.length
+        ? `<p class="mc-hint">暂未封存地点记忆。</p>`
+        : shown.map((m, idx) => {
+            const pName = resolvedNames[idx];
+            const mid = m.memory_id || m.id || "";
+            const hi = state.highlightedMemoryId && mid === state.highlightedMemoryId ? " is-deeplink-highlight" : "";
+            return `<button type="button" class="mc-memory-card mc-memory-card-btn${m.source === "memory_companion" ? " is-live-memory" : ""}${hi}" data-mem-idx="${idx}" data-memory-id="${esc(mid)}"><div class="mc-memory-title">${esc(m.title || "地点记忆")}</div><div class="mc-memory-text">${esc(m.summary || m.content || "")}</div><div class="mc-memory-foot"><span>${m.source === "memory_companion" ? "🧠" : "📍"} ${esc(pName)}</span><span>${esc(String(m.created_at || "").slice(0, 10))}</span></div></button>`;
+          }).join("")
+      );
     }
   }
 
@@ -655,55 +646,11 @@ export class UiPanels {
       this._popQcPlaceId = null;
       return;
     }
-    pop.classList.add("is-open");
-    pop.inert = false;
-    if (this._popQcPlaceId !== place.place_id) closeQuickChat(qcSlot);
-    this._popQcPlaceId = place.place_id;
-    document.getElementById("pop-place-name").textContent = place.name || "";
-    const isGroup = state.scope === "group", isFog = isPlaceUndiscovered(place, state.world, state.showFog !== false);
-    const fogTag = isFog ? " · 待探索迷雾" : ` · 到访 ${place.visit_count ?? 0} 次`;
-    const wishSt = isGroup ? "" : (place.wishlist_status || ((place.tags || []).includes("wishlist:visited") ? "visited" : ((place.tags || []).includes("wishlist:want") || place.kind === "wishlist") ? "want" : ""));
-    const wishTag = wishSt === "visited" ? " · ✓ 已打卡" : wishSt === "want" ? " · ♡ 愿望清单" : "";
-    document.getElementById("pop-place-sub").textContent = `${place.city || place.region_name || ""}${place.subtitle ? ` · ${place.subtitle}` : ""}${fogTag}${wishTag}`;
-    document.getElementById("pop-place-desc").textContent = place.summary || place.visual_brief || "";
-    const actions = document.getElementById("pop-place-actions");
-    const isCurrent = state.scene_snapshot?.place_id === place.place_id;
-    const selection = stopSelection(state);
-    const isQueued = selection.expected_next_place_id === place.place_id;
-    const hasIndoor = Boolean(place.indoor_space_id || (state.indoor_spaces || []).some((s) => s.is_mobile_base));
-    const wishBtnLabel = wishSt === "want" ? "✓ 打卡愿望" : wishSt === "visited" ? "✓ 已打卡 · 移出愿望" : "♡ 想去";
-    const wishNextAct = wishSt === "want" ? "checkin" : wishSt === "visited" ? "remove" : "add";
-    const hasCoords = Number.isFinite(Number(place.lat)) && Number.isFinite(Number(place.lng)) && state.world?.mode !== "custom";
-    const isEditing = Boolean(state.workshopEditMode);
-    actions.innerHTML = `${!isCurrent ? `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="pop-btn-travel">前往这里</button><button type="button" class="mc-btn mc-btn-sm ${isQueued ? "is-active" : ""}" id="pop-btn-queue-next">${isQueued ? "已预约下一站" : "预约下一站"}</button>` : `<button type="button" class="mc-btn mc-btn-primary mc-btn-sm" id="pop-btn-scene">此刻场景</button>`}<button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="pop-btn-quick-chat">💬 聊这里</button>${!isGroup ? `<button type="button" class="mc-btn mc-btn-sm${wishSt ? " is-active" : ""}" id="pop-btn-wishlist" data-wishlist-status="${esc(wishSt)}">${wishBtnLabel}</button>` : ""}${hasIndoor ? `<button type="button" class="mc-btn mc-btn-quiet mc-btn-sm" id="pop-btn-indoor">进屋平面</button>` : ""}<button type="button" class="mc-btn mc-btn-sm" id="pop-btn-photo">钉照片</button>${hasCoords ? `<button type="button" class="mc-btn mc-btn-sm" id="pop-btn-ext-nav">🧭 导航</button>` : ""}<button type="button" class="mc-btn mc-btn-sm ${isEditing ? "is-active" : "mc-btn-quiet"}" id="pop-btn-drag-edit" title="在地图上拖拽调整地标与居所位置">${isEditing ? "✓ 完成拖移" : "✋ 拖移位置"}</button>`;
-    if (isGroup) {
-      for (const id of ["travel", "queue-next", "wishlist", "photo", "drag-edit", "quick-chat"]) {
-        actions.querySelector("#pop-btn-" + id)?.remove();
-      }
-    }
-    actions.querySelector("#pop-btn-travel")?.addEventListener("click", () => this.callbacks.onStartTravel?.(place.place_id));
-    actions.querySelector("#pop-btn-queue-next")?.addEventListener("click", () => this.callbacks.onQueueNextStop?.(isQueued ? null : place.place_id, { clear: isQueued, selection }));
-    actions.querySelector("#pop-btn-scene")?.addEventListener("click", () => this.callbacks.onSwitchView?.("scene"));
-    actions.querySelector("#pop-btn-indoor")?.addEventListener("click", () => this.callbacks.onEnterIndoor?.(place));
-    actions.querySelector("#pop-btn-photo")?.addEventListener("click", () => this.openAddPhotoModal(place.place_id));
-    actions.querySelector("#pop-btn-wishlist")?.addEventListener("click", async event => {
-      const button = event.currentTarget;
-      if (chatTarget !== store.target || !button.isConnected || button.disabled) return;
-      button.disabled = true;
-      try { await this.callbacks.onManageWishlist?.(place, wishNextAct); }
-      finally { button.disabled = false; }
-    });
-    actions.querySelector("#pop-btn-ext-nav")?.addEventListener("click", () => this.callbacks.onOpenExternalNavigation?.(place));
-    actions.querySelector("#pop-btn-drag-edit")?.addEventListener("click", () => this.toggleWorkshopDragEdit());
-    const chatTarget = store.target;
-    actions.querySelector("#pop-btn-quick-chat")?.addEventListener("click", event => {
-      if (chatTarget !== store.target || !event.currentTarget.isConnected || store.state.selectedPlaceId !== place.place_id) return;
-      const ctx = { surface: "landmark", landmark_id: place.place_id, landmark_name: place.name, place_name: place.name, city: place.city || "", lat: place.lat, lng: place.lng, summary: place.summary || "" };
-      if (this.callbacks.onOpenQuickChat?.(ctx) || !qcSlot) return;
-      void toggleQuickChat(qcSlot, event.currentTarget, () => import("./quick-chat-composer.js?v=1.3.2"), {
-        context: ctx, apiClient, store, placeholder: `就「${place.name}」聊两句…`, onToast: (m, t) => this.toast(m, t),
-      });
-    });
+    const pid = place.place_id;
+    const reqTarget = store.target;
+    void import("./ui-place-popover.js?v=1.3.2")
+      .then((m) => m.renderPlacePopoverDom(this, this.state || state, pid, reqTarget))
+      .catch((err) => handleLazyChunkError(err, "map-place-popover", { app: this._photoPinAppRef, store }));
   }
 
   toggleWorkshopDragEdit() {

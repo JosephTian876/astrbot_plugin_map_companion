@@ -459,10 +459,54 @@
 
 .mc-lp-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 .mc-lp-actions .mc-btn-primary { flex: 1 1 auto; }
+
+/* 设置页天气同步与实况诊断卡片（陪伴小屋 ↔ 地图） */
+.mc-weather-sync-summary {
+  padding: 7px 10px;
+  border-radius: var(--mc-r-control);
+  background: var(--mc-surface-sunken);
+  border: 1px solid var(--mc-line);
+  font-size: var(--mc-text-xs);
+  font-weight: 500;
+  color: var(--mc-text-strong);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.mc-weather-sync-diag {
+  padding: 7px 10px;
+  border-radius: var(--mc-r-control);
+  background: var(--mc-surface-soft);
+  border: 1px solid var(--mc-line);
+  font-size: var(--mc-text-xs);
+  color: var(--mc-text-soft);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.mc-weather-sync-diag:empty { display: none; }
+.mc-weather-sync-diag.is-ok {
+  border-color: color-mix(in srgb, var(--mc-ok) 36%, var(--mc-line));
+  background: var(--mc-ok-quiet);
+  color: var(--mc-ok-ink);
+}
+.mc-weather-sync-diag.is-warn {
+  border-color: color-mix(in srgb, var(--mc-warn) 42%, var(--mc-line));
+  background: var(--mc-warn-quiet);
+  color: var(--mc-warn-ink);
+}
+.mc-weather-sync-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+.mc-weather-guide-details {
+  margin-top: 2px;
+}
 
 /* 设置页内联操作链接按钮 */
 .mc-inline-link-btn {
@@ -653,6 +697,17 @@
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
+  transition: border-color var(--mc-dur-fast) var(--mc-ease), background var(--mc-dur-fast) var(--mc-ease);
+}
+
+.mc-live-pill.is-clickable {
+  cursor: pointer;
+}
+
+.mc-live-pill.is-clickable:hover,
+.mc-live-pill.is-clickable:focus-visible {
+  border-color: var(--mc-accent);
+  background: var(--mc-surface-raised);
 }
 
 .mc-live-text {

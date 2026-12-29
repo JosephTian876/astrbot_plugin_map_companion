@@ -379,7 +379,7 @@ test("All 3 interactive surfaces wire lazy quick-chat and new modules pass synta
     const noComments = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     assert.equal(/\blocalStorage\b/.test(noComments), false, `No bare localStorage in ${modName}`);
   }
-  for (const surfaceFile of ["ui-panels.js", "map-streetview-modal.js", "memory-capsule-modal.js"]) {
+  for (const surfaceFile of ["ui-place-popover.js", "map-streetview-modal.js", "memory-capsule-modal.js"]) {
     const src = fs.readFileSync(path.join(JS_DIR, surfaceFile), "utf8");
     assert.match(src, /import\("\.\/quick-chat-composer\.js(?:\?v=[^"]+)?"\)/, `${surfaceFile} must lazy-import quick-chat-composer.js`);
   }

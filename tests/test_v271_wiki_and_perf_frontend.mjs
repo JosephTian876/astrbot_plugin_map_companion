@@ -83,9 +83,36 @@ await test("Item #25: Wiki resolver calls backend first & client fallback reject
   assert.equal(sp.zhQuery, "百内国家公园三塔峰");
   assert.equal(sp.enQuery, "Torres del Paine");
 
-  // Disaster filter
-  assert.equal(wikiMod.isUnrelatedDisasterTitle("英國海外航空911號班機空難", "富士山 (Mount Fuji)"), true);
-  assert.equal(wikiMod.isUnrelatedDisasterTitle("富士山", "富士山 (Mount Fuji)"), false);
+  // Structural MediaWiki category / disambiguation guard (replaces title keyword blacklist)
+  assert.equal(
+    wikiMod.isExcludedWikiPage(
+      {
+        title: "英國海外航空911號班機空難",
+        categories: [{ title: "Category:Aviation accidents and incidents in Japan" }],
+      },
+      "富士山 (Mount Fuji)"
+    ),
+    true
+  );
+  assert.equal(
+    wikiMod.isExcludedWikiPage(
+      { title: "富士山", categories: [{ title: "Category:Mountains of Japan" }] },
+      "富士山 (Mount Fuji)"
+    ),
+    false
+  );
+  assert.equal(
+    wikiMod.isExcludedWikiPage(
+      { title: "Monument to the Great Fire of London", categories: [{ title: "Category:Monuments and memorials in London" }] },
+      "Monument to the Great Fire of London"
+    ),
+    false,
+    "Historic landmarks containing 'Fire' must NOT be killed by title regex"
+  );
+  assert.equal(
+    wikiMod.isExcludedWikiPage({ title: "Foo (disambiguation)", pageprops: { disambiguation: "" } }, "Foo"),
+    true
+  );
 
   // Haversine 60km guard rejects 崇圣寺三塔 (17,156 km) & missing-coord 礁溪鄉
   const badPatagonia = wikiMod.selectBestWikiPage(
@@ -106,12 +133,23 @@ await test("Item #25: Wiki resolver calls backend first & client fallback reject
 
   const goodFuji = wikiMod.selectBestWikiPage(
     {
-      "1": { index: 1, title: "英國海外航空911號班機空難", coordinates: [{ lat: 35.363, lon: 138.73 }] },
-      "2": { index: 2, title: "富士山", coordinates: [{ lat: 35.3606, lon: 138.7274 }], extract: "日本最高峰" },
+      "1": {
+        index: 1,
+        title: "英國海外航空911號班機空難",
+        categories: [{ title: "Category:Aviation accidents and incidents in Japan" }],
+        coordinates: [{ lat: 35.363, lon: 138.73 }],
+      },
+      "2": {
+        index: 2,
+        title: "富士山",
+        categories: [{ title: "Category:Mountains of Japan" }],
+        coordinates: [{ lat: 35.3606, lon: 138.7274 }],
+        extract: "日本最高峰",
+      },
     },
     { lat: 35.3606, lng: 138.7274, rawQuery: "富士山 (Mount Fuji)", targetQuery: "富士山", mode: "geosearch" }
   );
-  assert.equal(goodFuji?.title, "富士山", "Geosearch must reject crash and pick 富士山");
+  assert.equal(goodFuji?.title, "富士山", "Geosearch must reject aviation-accident category and pick 富士山");
 
   // Backend-first unification
   const backendCalls = [];

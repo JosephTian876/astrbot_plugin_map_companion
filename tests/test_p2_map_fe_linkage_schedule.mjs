@@ -236,6 +236,7 @@ test("Four-state linkage diagnostics: standalone / pending_authorization / parti
         { key: "room_state.sync", granted: true },
         { key: "device_context.read", granted: true },
       ],
+      room_sync: { granted: true, confirmed: true, confirmed_revision: 1, revision: 1 },
     },
     config: { ui_theme_configured: "auto_follow_cottage" },
     scene_snapshot: { weather: { condition: "晴", temperature_c: 19, source: "host_snapshot" } },

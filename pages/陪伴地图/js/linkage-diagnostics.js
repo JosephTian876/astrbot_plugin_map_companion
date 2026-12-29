@@ -31,7 +31,11 @@ const AVATAR_SOURCE_DETAIL_ZH = Object.freeze({
   reference_asset: "角色参考立绘",
 });
 
-export async function openCottageAuthAction(app, store, { navigateToCottageFn = null, win = undefined, doc = undefined } = {}) {
+export async function openCottageAuthAction(
+  app,
+  store,
+  { navigateToCottageFn = null, win = undefined, doc = undefined, section = "action", focus = "cep-auth" } = {}
+) {
   const targetWin = win !== undefined ? win : (typeof window !== "undefined" ? window : null);
   const targetDoc = doc !== undefined ? doc : (typeof document !== "undefined" ? document : null);
   try {
@@ -43,18 +47,24 @@ export async function openCottageAuthAction(app, store, { navigateToCottageFn = 
       win: targetWin,
       doc: targetDoc,
       onToast: (m, t, d) => app?.ui?.toast?.(m, t, d),
-      section: "action",
-      focus: "cep-auth",
+      section,
+      focus,
       ext: "astrbot_plugin_map_companion",
     });
-    app?.ui?.toast?.(
-      "正在前往陪伴小屋「行动 → 外部插件授权」；若官方 7.6.x 版「行动」页顶栏无窗口下拉框，先在「感知/决策」页选好具体私聊窗口再切回「行动」即可。",
-      "info",
-      5200
-    );
+    const tip =
+      section === "perception"
+        ? "正在前往陪伴小屋「感知 → 天气」；配好城市天气后回到地图点「立即同步并测试天气」即生效。"
+        : "正在前往陪伴小屋「行动 → 外部插件授权」；若官方 7.6.x 版「行动」页顶栏无窗口下拉框，先在「感知/决策」页选好具体私聊窗口再切回「行动」即可。";
+    app?.ui?.toast?.(tip, "info", 5200);
     return result;
   } catch (_) {
-    app?.ui?.toast?.("请打开陪伴小屋「行动 → 外部插件授权」为「陪伴地图」开启同步权限。", "info", 4200);
+    app?.ui?.toast?.(
+      section === "perception"
+        ? "请打开陪伴小屋「感知 → 天气」检查天气源与城市设置。"
+        : "请打开陪伴小屋「行动 → 外部插件授权」为「陪伴地图」开启同步权限。",
+      "info",
+      4200
+    );
     return null;
   }
 }
@@ -124,22 +134,54 @@ export function resolveLinkageDiagnostics(state = {}) {
         : hasCap("role_identity.read");
 
   const contextGranted = hasCap("role_context.read");
-  const roomGranted = Boolean(hasCap("room_state.sync") || s.cottage_room_sync?.synced);
+  const roomSyncDiag = diag?.room_sync && typeof diag.room_sync === "object" ? diag.room_sync : null;
+  const roomSyncSnap = s.cottage_room_sync && typeof s.cottage_room_sync === "object" ? s.cottage_room_sync : null;
+  const roomDiagExplicit = Boolean(roomSyncDiag && typeof roomSyncDiag.confirmed === "boolean");
+  const roomConfirmedRev = Math.max(
+    0,
+    Number(
+      roomDiagExplicit
+        ? (roomSyncDiag.confirmed ? (roomSyncDiag.confirmed_revision ?? roomSyncDiag.revision ?? 0) : 0)
+        : (
+            roomSyncDiag?.confirmed_revision ??
+            roomSyncDiag?.revision ??
+            roomSyncSnap?.confirmed_revision ??
+            roomSyncSnap?.revision ??
+            0
+          )
+    ) || 0
+  );
+  const roomConfirmed = Boolean(
+    connected &&
+      (roomDiagExplicit
+        ? roomSyncDiag.confirmed === true
+        : (roomSyncSnap?.confirmed === true || (roomSyncSnap?.confirmed !== false && roomConfirmedRev > 0)))
+  );
+  const roomGranted = Boolean(
+    roomSyncDiag && (typeof roomSyncDiag.capability_granted === "boolean" || typeof roomSyncDiag.granted === "boolean")
+      ? (roomSyncDiag.capability_granted === true || roomSyncDiag.granted === true)
+      : (hasCap("room_state.sync") || roomConfirmed)
+  );
   const deviceGranted = Boolean(hasCap("device_context.read") || (!isGroup && s.user_live_context?.available));
 
+  const wxDiag = s.weather_diagnostics && typeof s.weather_diagnostics === "object" ? s.weather_diagnostics : null;
   const weatherMeta = resolveWeatherSourceMeta(s.scene_snapshot?.weather);
-  const weatherOk = Boolean(
-    weatherMeta.code === "host" ||
-    (contextGranted && weatherMeta.code !== "fallback") ||
-    (!connected && weatherMeta.code === "live")
-  );
-  const weatherNote = weatherMeta.label
-    ? weatherMeta.label
-    : weatherOk
-      ? "实时天气"
-      : connected
-        ? "待开启上下文授权"
-        : "离线估算";
+  const weatherOk = wxDiag
+    ? Boolean(wxDiag.match_status === "synced_from_companion" || wxDiag.active_source_code === "live")
+    : Boolean(
+        weatherMeta.code === "host" ||
+        (contextGranted && weatherMeta.code !== "fallback") ||
+        (!connected && weatherMeta.code === "live")
+      );
+  const weatherNote = wxDiag?.status_badge
+    ? String(wxDiag.status_badge)
+    : weatherMeta.label
+      ? weatherMeta.label
+      : weatherOk
+        ? "实时天气"
+        : connected
+          ? "待开启上下文授权"
+          : "离线估算";
 
   const cfgTheme = String(s.config?.ui_theme_configured || s.config?.ui_theme || "").trim().toLowerCase();
   const followsCottageTheme = !cfgTheme || cfgTheme === "auto_follow_cottage" || cfgTheme === "follow_cottage";
@@ -181,7 +223,7 @@ export function resolveLinkageDiagnostics(state = {}) {
       id: "weather",
       capKey: "role_context.read",
       label: "实况天气",
-      ok: Boolean(weatherOk && !weatherMeta.isFallback),
+      ok: wxDiag ? weatherOk : Boolean(weatherOk && !weatherMeta.isFallback),
       detail: weatherNote,
     },
     {
@@ -194,13 +236,15 @@ export function resolveLinkageDiagnostics(state = {}) {
     {
       id: "room_sync",
       capKey: "room_state.sync",
-      label: "房间同步",
-      ok: Boolean(connected && roomGranted),
+      label: "房间同步（屋舍风格）",
+      ok: roomConfirmed,
       detail: !connected
         ? "本地空间独立展示"
-        : roomGranted
-          ? "室内房间与动线保持同步"
-          : "未开启房间状态同步",
+        : roomConfirmed
+          ? `屋舍外观风格已同步 · rev ${roomConfirmedRev || 1}`
+          : roomGranted
+            ? "已授权屋舍风格同步 · 等待小屋回执"
+            : "未开启屋舍风格同步授权",
     },
     {
       id: "device_location",
@@ -675,7 +719,7 @@ export function createSidebarScheduleDualTabHelper(ui) {
 export function openLinkageDiagnosticPopover(
   anchorEl,
   state,
-  { onNavigateCottage = null, onSyncNow = null, onApplyStandardPreset = null, onClose = null } = {}
+  { onNavigateCottage = null, onSyncNow = null, onApplyStandardPreset = null, onOpenWeatherSettings = null, onClose = null } = {}
 ) {
   if (typeof document === "undefined" || !document.body) return null;
   const existing = document.getElementById("mc-linkage-popover");
@@ -761,10 +805,15 @@ export function openLinkageDiagnosticPopover(
             : ""
         }
         <button type="button" class="mc-btn ${showPresetBtn ? "mc-btn-quiet" : "mc-btn-primary"} mc-btn-sm" id="btn-linkage-open-cottage">前往陪伴小屋调整授权 →</button>
+        ${String(st?.scope || "").toLowerCase() === "group" ? "" : `<button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-linkage-weather-settings">🌦️ 天气同步设置</button>`}
         <button type="button" class="mc-btn mc-btn-sm mc-btn-quiet" id="btn-linkage-sync-now" ${syncing ? "disabled" : ""}>${syncing ? "同步中…" : "立即同步"}</button>
       </div>
     `;
     pop.querySelector(".mc-lp-close")?.addEventListener("click", closePop);
+    pop.querySelector("#btn-linkage-weather-settings")?.addEventListener("click", () => {
+      closePop();
+      onOpenWeatherSettings?.();
+    });
     pop.querySelector("#btn-linkage-apply-standard")?.addEventListener("click", async () => {
       if (applyingPreset) return;
       applyingPreset = true;

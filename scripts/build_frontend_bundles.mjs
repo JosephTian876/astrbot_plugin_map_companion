@@ -74,6 +74,7 @@ const LAZY_CHUNKS = {
     "art-job-tracker.js",
     "standalone-fullscreen.js",
     "settings-form-renderer.js",
+    "ui-place-popover.js",
     "photo-pin-hydrator.js",
     "living-window-panel.js",
   ],
@@ -394,7 +395,10 @@ fs.writeFileSync(path.join(DIST_DIR, "bundle-manifest.json"), JSON.stringify(man
 const indexPath = path.join(PAGE_DIR, "index.html");
 const indexHtml = fs.readFileSync(indexPath, "utf8");
 const preloadTags = manifest.static_boot_js
-  .map((rel) => `  <link rel="modulepreload" href="./${rel}?v=${ENTRY_VER}" />`)
+  .map((rel) => {
+    const qVer = rel === manifest.boot_entry ? ENTRY_VER : ASSET_VER;
+    return `  <link rel="modulepreload" href="./${rel}?v=${qVer}" />`;
+  })
   .join("\n");
 let updatedHtml = indexHtml.replace(
   /(?:  <link rel="modulepreload" href="\.\/dist\/[^"]+" \/>\r?\n?)+/,

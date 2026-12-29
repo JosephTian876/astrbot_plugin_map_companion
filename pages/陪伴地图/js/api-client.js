@@ -603,6 +603,14 @@ class MapCompanionApiClient {
     return this.get("companion/text-summary", { scope: this._scope, ...params });
   }
 
+  getWeatherStatus(params = {}) {
+    return this.get("weather/status", { scope: this._scope, ...params });
+  }
+
+  syncWeather(payload = {}) {
+    return this.post("weather/sync", { scope: this._scope, ...payload });
+  }
+
   listUnifiedPhotos(params = {}) {
     return this.get("photos", { scope: this._scope, ...params });
   }

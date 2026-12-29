@@ -13,6 +13,7 @@ const keys = {
   "home-lng": "user_home_lng",
   "home-tz": "user_home_timezone",
   "role-tz-mode": "role_timezone_mode",
+  "weather-sync-mode": "weather_sync_mode",
   "proxy-url": "proxy_url",
   "proxy-bypass": "proxy_bypass_domains",
   "avatar-url": "character_avatar_url",
@@ -245,6 +246,9 @@ export function bindSettingsForm(app) {
 async function applyChanges(app, partial, target, reloadEngine) {
   if ("character_avatar_mode" in partial || "character_avatar_url" in partial) await app._hydrateAvatar(true);
   if (target !== store.target) return;
+  if ("weather_sync_mode" in partial) {
+    await app.refreshState?.({ silent: true, full: false }).catch?.(() => {});
+  }
   if ("route_line_mode" in partial) app.mapEngine?.setRouteLineMode?.(partial.route_line_mode, { persist: false, silent: true });
   const style = partial.default_map_style;
   const reload = reloadEngine && ["proxy_url", "clear_proxy", "proxy_bypass_domains", "map_engine_tier"].some(key => key in partial);

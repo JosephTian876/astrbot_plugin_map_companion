@@ -434,6 +434,7 @@
 :root.mc-mobile-ui #btn-toggle-custom-image-key-vis,
 :root.mc-mobile-ui .mc-secret-clear-wrap,
 :root.mc-mobile-ui .mc-auth-guide-summary,
+:root.mc-mobile-ui #settings-weather-sync-section .mc-btn,
 :root.mc-mobile-ui #mc-linkage-popover .mc-btn-sm,
 :root.mc-mobile-ui #mc-linkage-popover .mc-lp-close,
 :root[data-embed="android"] #modal-settings .mc-btn-sm,
@@ -443,6 +444,7 @@
 :root[data-embed="android"] #btn-toggle-custom-image-key-vis,
 :root[data-embed="android"] .mc-secret-clear-wrap,
 :root[data-embed="android"] .mc-auth-guide-summary,
+:root[data-embed="android"] #settings-weather-sync-section .mc-btn,
 :root[data-embed="android"] #mc-linkage-popover .mc-btn-sm,
 :root[data-embed="android"] #mc-linkage-popover .mc-lp-close {
   min-height: 44px;

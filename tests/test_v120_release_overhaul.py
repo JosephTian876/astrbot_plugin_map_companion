@@ -521,7 +521,7 @@ def test_conf_schema_quickstart_and_seamless_section_migration():
     assert len(schema["basic"]["items"]) == 6
     assert len(schema["permissions"]["items"]) == 5
     total_keys = sum(len(sec["items"]) for sec in schema.values())
-    assert total_keys == 68
+    assert total_keys == 69
 
     # Upgrading from v1.1 (basic.owner_user_ids customized) to v1.2 (permissions.owner_user_ids default [])
     migrated = flatten_plugin_config(
@@ -564,7 +564,9 @@ def test_conf_schema_quickstart_and_seamless_section_migration():
 def test_wiki_guard_shared_json_ssot_and_weather_hygiene():
     json_path = REPO_ROOT / "pages" / "陪伴地图" / "js" / "wiki-guard-patterns.json"
     data = json.loads(json_path.read_text(encoding="utf-8"))
-    assert data["zh"] and data["en"]
+    assert data["excluded_pageprops"] and data["excluded_categories"]
+    assert int(data["max_distance_km"]) == 60
+    assert "zh" not in data and "en" not in data
     weather_src = (REPO_ROOT / "core" / "weather_service.py").read_text(encoding="utf-8")
     assert '"Vi" + "enna"' not in weather_src
     assert '"vi" + "enna"' not in weather_src

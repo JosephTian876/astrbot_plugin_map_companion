@@ -38,7 +38,7 @@ from core.geo_gateway import (
     GeoGateway,
     MAX_TILE_BATCH_SIZE,
     MAX_WIKI_SEARCH_DISTANCE_KM,
-    is_unrelated_disaster_title,
+    is_excluded_wiki_page,
     select_best_wiki_page,
     split_bilingual_wiki_query,
 )
@@ -116,11 +116,41 @@ def test_bilingual_query_splitting_and_disaster_filter():
     assert zh_q2 == "大堡礁心形礁"
     assert en_q2 == "Great Barrier Reef"
 
-    # Disaster/accident titles MUST be rejected unless query asks for them
-    assert is_unrelated_disaster_title("英國海外航空911號班機空難", "富士山 (Mount Fuji)") is True
-    assert is_unrelated_disaster_title("BOAC Flight 911 crash", "Mount Fuji") is True
-    assert is_unrelated_disaster_title("富士山", "富士山 (Mount Fuji)") is False
-    assert is_unrelated_disaster_title("英國海外航空911號班機空難", "911空难事故") is False
+    # Structural MediaWiki category / disambiguation guard (replaces disaster title blacklist)
+    assert (
+        is_excluded_wiki_page(
+            {
+                "title": "英國海外航空911號班機空難",
+                "categories": [{"title": "Category:Aviation accidents and incidents in Japan"}],
+            },
+            "富士山 (Mount Fuji)",
+        )
+        is True
+    )
+    assert (
+        is_excluded_wiki_page(
+            {"title": "富士山", "categories": [{"title": "Category:Mountains of Japan"}]},
+            "富士山 (Mount Fuji)",
+        )
+        is False
+    )
+    assert (
+        is_excluded_wiki_page(
+            {
+                "title": "Monument to the Great Fire of London",
+                "categories": [{"title": "Category:Monuments and memorials in London"}],
+            },
+            "Monument to the Great Fire of London",
+        )
+        is False
+    )
+    assert (
+        is_excluded_wiki_page(
+            {"title": "Foo (disambiguation)", "pageprops": {"disambiguation": ""}},
+            "Foo",
+        )
+        is True
+    )
 
 
 @pytest.mark.asyncio
@@ -237,12 +267,14 @@ async def test_wiki_resolver_rejects_patagonia_dali_gbr_jiaoxi_and_fuji_crash():
                     "index": 1,
                     "title": "英國海外航空911號班機空難",
                     "extract": "1966年於富士山附近發生的空難事故。",
+                    "categories": [{"title": "Category:Aviation accidents and incidents in Japan"}],
                     "coordinates": [{"lat": 35.363, "lon": 138.730}],
                 },
                 "2": {
                     "index": 2,
                     "title": "富士山",
                     "extract": "富士山是日本最高峰，海拔3,776公尺的休眠火山。",
+                    "categories": [{"title": "Category:Mountains of Japan"}],
                     "coordinates": [{"lat": 35.3606, "lon": 138.7274}],
                     "thumbnail": {"source": "https://thumb.wikimedia.org/fuji.jpg"},
                 },

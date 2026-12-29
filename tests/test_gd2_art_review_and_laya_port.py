@@ -328,16 +328,14 @@ async def test_media_jobs_visual_shift_worthy_falls_back_to_laya_decision_port()
             assert isinstance(port_calls[0]["state"], str)
             assert json.loads(str(port_calls[0]["state"]))["place_name"] == snap.place_name
 
-            # 2) AstrBot context.decision fails -> seamlessly falls back to context._companion_v2_laya_decision_port
+            # 2) AstrBot context.decision fails -> seamlessly falls back to CEP v2 CompanionBridge.get_laya_decision_port()
             failing_decision = SimpleNamespace(ask=AsyncMock(side_effect=RuntimeError("no astrbot provider")))
-            ctx_with_port = SimpleNamespace(
-                decision=failing_decision,
-                _companion_v2_laya_decision_port=_FakeLayaPort(True),
-            )
+            cb_allow = SimpleNamespace(get_laya_decision_port=lambda: _FakeLayaPort(True))
             bridge_allow = SceneArtBridge(
                 svc,
                 host_api_fn=lambda: None,
-                astrbot_context=ctx_with_port,
+                astrbot_context=SimpleNamespace(decision=failing_decision),
+                companion_bridge=cb_allow,
             )
             worthy2, gate_reason2 = await bridge_allow._evaluate_visual_shift_worthy(
                 snap, role_id=world.role_id, signature="sig_2", reason="place_changed"
@@ -346,23 +344,53 @@ async def test_media_jobs_visual_shift_worthy_falls_back_to_laya_decision_port()
             assert gate_reason2 == "laya_allow"
             failing_decision.ask.assert_awaited_once()
 
-            # 3) Fallback also supports classify_questions-only port & unwraps answers envelope
-            class _ClassifyOnlyPort:
-                def is_ready(self) -> bool:
+            # 3) CompanionBridge.get_laya_decision_port() uses pure CEP v2 decision_infer (zero reflection!)
+            class _CepV2DecisionHost:
+                def __init__(self, decision_payload: dict[str, object]) -> None:
+                    self._payload = decision_payload
+                    self.calls: list[dict[str, object]] = []
+
+                def decision_infer(self, request=None, **_kw):
+                    self.calls.append(dict(request or {}))
+                    return dict(self._payload)
+
+            from bridges.extension_window import ExtensionWindow
+
+            fake_host = _CepV2DecisionHost(
+                {"status": "ok", "answers": {"visual_shift_worthy": {"noul": 0.12}}}
+            )
+
+            class _GrantedWin(ExtensionWindow):
+                def __init__(self):
+                    self._api = fake_host
+                    self._ext = "astrbot_plugin_map_companion"
+                    self._token = "tok"
+                    self._primary_role = "companion"
+                    self._closed = False
+                    self._active = lambda: True
+                    self._methods = frozenset({"decision_infer", "get_extension_target", "register_extension"})
+                    self._requested = frozenset({"decision.infer"})
+                    self._targets = {}
+
+                def available(self, role_id: str = "", capability: str = "") -> bool:
                     return True
 
-                async def classify_questions(self, state: str, questions: dict[str, object]) -> dict[str, object]:
-                    assert isinstance(state, str)
-                    assert questions["visual_shift_worthy"]["type"] == "noul"  # type: ignore[index]
+                def target(self, role_id: str = "", user_id: str = "", capability: str = "") -> dict[str, object]:
                     return {
-                        "status": "ok",
-                        "answers": {"visual_shift_worthy": {"noul": 0.12}},
+                        "ok": True,
+                        "role_id": "companion",
+                        "map_role_id": "companion",
+                        "window_id": "w_1",
+                        "account_id": "a_1",
+                        "authorization_version": 1,
+                        "capabilities": ("decision.infer",),
                     }
 
-            comp_bridge = CompanionBridge(
-                svc,
-                astrbot_context=SimpleNamespace(_companion_v2_laya_decision_port=_ClassifyOnlyPort()),
-            )
+                def decision_infer(self, *, request=None, **_kw):
+                    return fake_host.decision_infer(request=request)
+
+            comp_bridge = CompanionBridge(svc, astrbot_context=SimpleNamespace())
+            comp_bridge._host_api = _GrantedWin()
             assert comp_bridge.get_laya_decision_port() is not None
             bridge_cls = SceneArtBridge(
                 svc,
@@ -375,12 +403,14 @@ async def test_media_jobs_visual_shift_worthy_falls_back_to_laya_decision_port()
             )
             assert worthy3 is False
             assert gate_reason3 == "laya_skip"
+            assert len(fake_host.calls) == 1
 
-            # 4) Unready port fails open cleanly
+            # 4) Unready port fails open cleanly (and legacy _companion_v2_laya_decision_port reflection is ignored!)
             bridge_unready = SceneArtBridge(
                 svc,
                 host_api_fn=lambda: None,
-                astrbot_context=SimpleNamespace(_companion_v2_laya_decision_port=_FakeLayaPort(False, ready=False)),
+                astrbot_context=SimpleNamespace(_companion_v2_laya_decision_port=_FakeLayaPort(False, ready=True)),
+                companion_bridge=SimpleNamespace(get_laya_decision_port=lambda: _FakeLayaPort(False, ready=False)),
             )
             worthy4, gate_reason4 = await bridge_unready._evaluate_visual_shift_worthy(
                 snap, role_id=world.role_id, signature="sig_4", reason="scene_opened"
@@ -451,10 +481,8 @@ async def test_scene_art_bridge_multimodal_decision_service_adapts_astrbot_and_f
             bridge_laya = SceneArtBridge(
                 svc,
                 host_api_fn=lambda: None,
-                astrbot_context=SimpleNamespace(
-                    decision=_TextOnlyAstrBotDecision(),
-                    _companion_v2_laya_decision_port=_MultimodalLayaPort(),
-                ),
+                astrbot_context=SimpleNamespace(decision=_TextOnlyAstrBotDecision()),
+                companion_bridge=SimpleNamespace(get_laya_decision_port=lambda: _MultimodalLayaPort()),
             )
             res_laya = await bridge_laya.art_review_gate.review_image(
                 _make_sample_png(),
