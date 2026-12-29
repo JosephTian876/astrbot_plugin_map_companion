@@ -1967,13 +1967,21 @@
   align-items: center;
   justify-content: space-between;
   gap: 9px;
-  min-height: 42px;
+  min-height: 44px;
 }
 
 :root.mc-mobile-ui .mc-sheet-header-row > div:first-of-type,
 :root[data-embed="android"] .mc-sheet-header-row > div:first-of-type {
   flex: 1 1 auto;
   min-width: 0;
+}
+
+:root.mc-mobile-ui #sheet-summary,
+:root[data-embed="android"] #sheet-summary {
+  min-height: 44px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
 }
 
 :root.mc-mobile-ui .mc-sheet-mini-avatar,
@@ -2259,6 +2267,22 @@
 
 :root[data-embed="android"][data-active-view="scene"]:has(#scene-arc-ribbon-bar:not([hidden])) .mc-toast-stack {
   top: calc(88px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+}
+
+:root.mc-mobile-ui:has(#view-map.is-active:not(.is-travel-eta-visible)) .mc-toast-stack {
+  top: calc(var(--mc-m-topbar-h, 52px) + 76px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+}
+
+:root.mc-mobile-ui:has(#mc-sync-note:not([hidden])) .mc-toast-stack,
+:root.mc-mobile-ui:has(#mc-sync-note:not([hidden])):has(#view-map.is-active) .mc-toast-stack {
+  top: calc(var(--mc-m-topbar-h, 52px) + 124px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+}
+
+:root.mc-mobile-ui:has(#mc-sync-note:not([hidden])):has(#view-map.is-travel-eta-visible) .mc-toast-stack {
+  top: calc(var(--mc-m-topbar-h, 52px) + 176px + env(safe-area-inset-top, 0px));
   bottom: auto;
 }
 

@@ -2612,6 +2612,14 @@ body.mc-replay-active #ge-knowledge-card {
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    min-height: 44px;
+  }
+
+  #sheet-summary {
+    min-height: 44px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
   }
 
   .mc-sheet-place-title {
@@ -2683,6 +2691,14 @@ body.mc-replay-active #ge-knowledge-card {
   .mc-toast-stack,
   :root[data-active-view] .mc-toast-stack {
     top: calc(env(safe-area-inset-top, 0px) + 114px);
+    bottom: auto;
+  }
+}
+
+@media (max-width: 768px) {
+  :root:has(#mc-sync-note:not([hidden])) .mc-toast-stack,
+  :root[data-active-view]:has(#mc-sync-note:not([hidden])) .mc-toast-stack {
+    top: calc(env(safe-area-inset-top, 0px) + 172px);
     bottom: auto;
   }
 }
