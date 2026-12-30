@@ -7,6 +7,7 @@ import copy
 import re
 import time
 from collections.abc import Mapping
+from contextlib import nullcontext
 from typing import Any
 
 from .. import diagnostics
@@ -105,22 +106,71 @@ class LocationContextMixin:
                 line = f"{line}（{'，'.join(priv_bits)}）"
         return _truncate_chars(line, 110)
 
-    def _resolve_read_role_id(self, role_id: str | None) -> str | None:
-        """Resolve an optional role_id for read-only location callbacks without creating phantom worlds."""
-        req = str(role_id or "").strip()
-        if not req:
-            return None
-        mapped = self.resolve_map_role_id(req)
+    def _readonly_scope_role_key(self, eff_role_id: str) -> str:
         primary = self.service._primary_role_id()
-        if mapped == primary:
-            return mapped
+        return "" if eff_role_id == primary else eff_role_id
+
+    def _location_scope_context(
+        self,
+        *,
+        is_group: bool,
+        eff_role_id: str,
+        user_id: str | None = None,
+    ) -> Any:
+        try:
+            from ...core.services.role_scope import bind_scope
+        except ImportError:
+            from core.services.role_scope import bind_scope  # type: ignore[no-redef]
+        if is_group:
+            return bind_scope(user_id="", role_key="")
+        clean_uid = str(user_id or "").strip()
+        if clean_uid:
+            return bind_scope(
+                user_id=clean_uid,
+                role_key=self._readonly_scope_role_key(eff_role_id),
+            )
+        return nullcontext()
+
+    def _resolve_read_role_id(
+        self,
+        role_id: str | None,
+        *,
+        is_group: bool = False,
+    ) -> str:
+        """Pure read-only role resolution for location/CEP callbacks.
+
+        Never writes ``role_aliases``, never calls host snapshots (preserving 0-host-reentry),
+        never follows orphan ``presence_state`` rows, and never inherits ContextVar scopes in group chat.
+        """
+        primary = self.service._primary_role_id()
         storage = getattr(self.service, "storage", None)
         list_worlds = getattr(storage, "list_worlds", None)
-        if callable(list_worlds) and list_worlds(mapped):
+
+        def _has_world(cand: str) -> bool:
+            return bool(cand and callable(list_worlds) and list_worlds(cand))
+
+        req = str(role_id or "").strip()
+        if not req:
+            if not is_group:
+                scoped_fn = getattr(self.service, "_scoped_role_id", None)
+                scoped = str(scoped_fn() or "").strip() if callable(scoped_fn) else ""
+                if scoped and (scoped == primary or _has_world(scoped)):
+                    return scoped
+            return primary
+
+        if req == primary or _has_world(req):
+            return req
+
+        pc_map = getattr(self, "_pc_to_map_role_id", None)
+        mapped = str(pc_map.get(req) or "").strip() if isinstance(pc_map, Mapping) else ""
+        if not mapped:
+            aliases_fn = getattr(self.service, "_role_aliases", None)
+            aliases = aliases_fn() if callable(aliases_fn) else {}
+            if isinstance(aliases, Mapping):
+                mapped = str(aliases.get(req) or "").strip()
+        if mapped and (mapped == primary or _has_world(mapped)):
             return mapped
-        get_presence = getattr(storage, "get_presence", None)
-        if callable(get_presence) and get_presence(mapped) is not None:
-            return mapped
+
         return primary
 
     def _compute_location_state(
@@ -129,15 +179,48 @@ class LocationContextMixin:
         *,
         scope: str | None = None,
         role_id: str | None = None,
+        user_id: str | None = None,
         prompt_max_tokens: int = 120,
     ) -> dict[str, Any]:
-        scope_kind, extracted_role_id = self._extract_scope_and_role(
-            request, scope=scope, role_id=role_id
-        )
+        extra: dict[str, Any] = {}
+        if scope is not None:
+            extra["scope"] = scope
+        if role_id is not None:
+            extra["role_id"] = role_id
+        if user_id is not None:
+            extra["user_id"] = user_id
+        scope_info = inspect_cep_request_scope(request, extra=extra or None)
+        scope_kind = scope_info["scope_kind"]
         is_group = scope_kind == "group"
-        eff_role_id = self._resolve_read_role_id(extracted_role_id)
+        eff_role_id = self._resolve_read_role_id(scope_info["role_id"] or None, is_group=is_group)
+        eff_user_id = "" if is_group else str(scope_info["user_id"] or "").strip()
 
-        _, world, presence, place = self.service.resolve_active_context(role_id=eff_role_id)
+        with self._location_scope_context(
+            is_group=is_group,
+            eff_role_id=eff_role_id,
+            user_id=eff_user_id or None,
+        ):
+            return self._compute_location_state_bound(
+                scope_kind=scope_kind,
+                is_group=is_group,
+                eff_role_id=eff_role_id,
+                eff_user_id=eff_user_id,
+                prompt_max_tokens=prompt_max_tokens,
+            )
+
+    def _compute_location_state_bound(
+        self,
+        *,
+        scope_kind: str,
+        is_group: bool,
+        eff_role_id: str,
+        eff_user_id: str,
+        prompt_max_tokens: int,
+    ) -> dict[str, Any]:
+        _, world, presence, place = self.service.resolve_active_context(
+            role_id=eff_role_id,
+            skip_host_reentry=is_group,
+        )
         if is_group:
             presence, place, _ = self.service._sanitize_group_context(world, presence, place)
         snap = self.service._build_snapshot_sync(
@@ -262,7 +345,7 @@ class LocationContextMixin:
             )
         )
 
-        tz_mode = self.service._effective_timezone_mode()
+        tz_mode = self.service._effective_timezone_mode(skip_host_reentry=is_group)
         past_visit_getter = getattr(self.service, "get_cached_past_visit_hint", None)
         past_visit_hint = (
             ""
@@ -322,6 +405,7 @@ class LocationContextMixin:
         return {
             "scope_kind": scope_kind,
             "is_group": is_group,
+            "user_id": eff_user_id,
             "world": world,
             "snap": snap,
             "place": place,
@@ -401,12 +485,13 @@ class LocationContextMixin:
         *,
         scope: str | None = None,
         role_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict[str, Any] | None:
         """TOP 2: Compact CEP v1 Resonance ContextProvider (strictly <= 95 tokens, KV-Cache safe, strict group privacy)."""
         if not self._is_enabled_fn():
             return None
         state = self._compute_location_state(
-            request, scope=scope, role_id=role_id, prompt_max_tokens=68
+            request, scope=scope, role_id=role_id, user_id=user_id, prompt_max_tokens=68
         )
         is_group = bool(state.get("is_group", False))
         snap = state["snap"]
@@ -433,38 +518,44 @@ class LocationContextMixin:
 
         # Event-driven TTL delta slot (omitted completely when idle -> 0 extra tokens)
         if not is_group:
-            delta_text = ""
-            act_fn = getattr(self.service, "_active_spatial_activity", None)
-            active_act = act_fn(world.role_id, world.world_id) if callable(act_fn) else None
-            recent_rc = str(prompt_ctx.pop("recent_room_change", "") or "").strip()
-            if recent_rc:
-                delta_text = _truncate_chars(recent_rc, 24)
-            else:
-                if isinstance(active_act, Mapping) and active_act.get("active"):
-                    src_tag = str(active_act.get("source") or "").strip()
-                    act_lbl = str(active_act.get("label") or active_act.get("activity") or src_tag).strip()
-                    if act_lbl:
-                        delta_text = _truncate_chars(act_lbl, 24)
-            if delta_text:
-                prompt_ctx["delta"] = delta_text
+            eff_uid = str(state.get("user_id") or user_id or "").strip() or None
+            with self._location_scope_context(
+                is_group=False,
+                eff_role_id=world.role_id,
+                user_id=eff_uid,
+            ):
+                delta_text = ""
+                act_fn = getattr(self.service, "_active_spatial_activity", None)
+                active_act = act_fn(world.role_id, world.world_id) if callable(act_fn) else None
+                recent_rc = str(prompt_ctx.pop("recent_room_change", "") or "").strip()
+                if recent_rc:
+                    delta_text = _truncate_chars(recent_rc, 24)
+                else:
+                    if isinstance(active_act, Mapping) and active_act.get("active"):
+                        src_tag = str(active_act.get("source") or "").strip()
+                        act_lbl = str(active_act.get("label") or active_act.get("activity") or src_tag).strip()
+                        if act_lbl:
+                            delta_text = _truncate_chars(act_lbl, 24)
+                if delta_text:
+                    prompt_ctx["delta"] = delta_text
 
-            # Dual-city weather contrast cue when |ΔT| >= 8°C (private-only)
-            care = (active_act or {}).get("weather_care")
-            if isinstance(care, Mapping):
-                t_delta = care.get("delta_temperature_c")
-                if isinstance(t_delta, (int, float)) and abs(float(t_delta)) >= 8.0:
-                    u_cond = str(care.get("user_weather_label") or "").strip()
-                    u_temp = care.get("user_temperature_c")
-                    if u_cond and isinstance(u_temp, (int, float)):
-                        prompt_ctx["wx_gap"] = _truncate_chars(f"{u_cond} {int(round(float(u_temp)))}°C", 14)
+                # Dual-city weather contrast cue when |ΔT| >= 8°C (private-only)
+                care = (active_act or {}).get("weather_care")
+                if isinstance(care, Mapping):
+                    t_delta = care.get("delta_temperature_c")
+                    if isinstance(t_delta, (int, float)) and abs(float(t_delta)) >= 8.0:
+                        u_cond = str(care.get("user_weather_label") or "").strip()
+                        u_temp = care.get("user_temperature_c")
+                        if u_cond and isinstance(u_temp, (int, float)):
+                            prompt_ctx["wx_gap"] = _truncate_chars(f"{u_cond} {int(round(float(u_temp)))}°C", 14)
 
-            # TOP 1 passive furniture-anchored episodic memory hint (private-only, <=12 tok)
-            if state.get("transit_out") is None:
-                anchor_note = self._collect_room_anchor_note(
-                    world.world_id, place.place_id, str(prompt_ctx.get("room") or snap.room_name or ""), world.role_id
-                )
-                if anchor_note:
-                    prompt_ctx["anchor_note"] = anchor_note
+                # TOP 1 passive furniture-anchored episodic memory hint (private-only, <=12 tok)
+                if state.get("transit_out") is None:
+                    anchor_note = self._collect_room_anchor_note(
+                        world.world_id, place.place_id, str(prompt_ctx.get("room") or snap.room_name or ""), world.role_id
+                    )
+                    if anchor_note:
+                        prompt_ctx["anchor_note"] = anchor_note
         else:
             for priv_k in ("delta", "wx_gap", "anchor_note", "recent_room_change", "past_visit"):
                 prompt_ctx.pop(priv_k, None)
@@ -526,22 +617,33 @@ class LocationContextMixin:
         user_id: str | None = None,
         skip_host_reentry: bool = True,
     ) -> dict[str, Any]:
-        clean_uid = str(user_id or "").strip()
-        if clean_uid:
-            try:
-                from ...core.services.role_scope import bind_scope
-            except ImportError:
-                from core.services.role_scope import bind_scope  # type: ignore[no-redef]
-            with bind_scope(user_id=clean_uid, role_key=role_id or None):
-                return self._build_cep_globe_telemetry_projection(
-                    scope_kind=scope_kind,
-                    role_id=role_id,
-                    user_id="",
-                    skip_host_reentry=skip_host_reentry,
-                )
         is_group = scope_kind == "group"
-        eff_role_id = self._resolve_read_role_id(role_id)
-        rid, world, presence, place = self.service.resolve_active_context(role_id=eff_role_id)
+        eff_role_id = self._resolve_read_role_id(role_id, is_group=is_group)
+        clean_uid = "" if is_group else str(user_id or "").strip()
+        with self._location_scope_context(
+            is_group=is_group,
+            eff_role_id=eff_role_id,
+            user_id=clean_uid or None,
+        ):
+            return self._build_cep_globe_telemetry_projection_bound(
+                scope_kind=scope_kind,
+                is_group=is_group,
+                eff_role_id=eff_role_id,
+                skip_host_reentry=skip_host_reentry,
+            )
+
+    def _build_cep_globe_telemetry_projection_bound(
+        self,
+        *,
+        scope_kind: str,
+        is_group: bool,
+        eff_role_id: str,
+        skip_host_reentry: bool,
+    ) -> dict[str, Any]:
+        rid, world, presence, place = self.service.resolve_active_context(
+            role_id=eff_role_id,
+            skip_host_reentry=skip_host_reentry or is_group,
+        )
         snap = self.service._build_snapshot_sync(
             world=world,
             presence=presence,
@@ -998,13 +1100,14 @@ class LocationContextMixin:
         *,
         scope: str | None = None,
         role_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Compact CEP v1/v2 ``get_visual_brief`` callback (strictly skipped for image.edit & cosplay)."""
         if not self._is_enabled_fn():
             return None
         if self._should_suppress_visual_brief(request):
             return None
-        res = self.get_scene_visual_brief(request, scope=scope, role_id=role_id)
+        res = self.get_scene_visual_brief(request, scope=scope, role_id=role_id, user_id=user_id)
         if not isinstance(res, Mapping):
             return None
         brief = _truncate_chars(str(res.get("brief") or res.get("summary") or "").strip(), 80)
@@ -1018,16 +1121,17 @@ class LocationContextMixin:
 
     def get_live_location(
         self,
-        request: Mapping[str, Any] | None = None,
+        request: Any = None,
         *,
         scope: str | None = None,
         role_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Return ``companion.world-location.v1`` Single-Source-of-Truth location snapshot."""
         if not self._is_enabled_fn():
             return None
         state = self._compute_location_state(
-            request, scope=scope, role_id=role_id, prompt_max_tokens=120
+            request, scope=scope, role_id=role_id, user_id=user_id, prompt_max_tokens=120
         )
         is_group = state["is_group"]
         world = state["world"]
@@ -1054,7 +1158,7 @@ class LocationContextMixin:
             "latitude": snap.latitude,
             "longitude": snap.longitude,
             "timezone": snap.timezone,
-            "timezone_mode": self.service._effective_timezone_mode(),
+            "timezone_mode": self.service._effective_timezone_mode(skip_host_reentry=is_group),
             "local_time": state["local_time_paren"],
             "weather": {
                 "condition": w_cond,
@@ -1092,20 +1196,42 @@ class LocationContextMixin:
     # ------------------------------------------ Callback (B): Planning Places
     def get_planning_places(
         self,
-        request: Mapping[str, Any] | None = None,
+        request: Any = None,
         *,
+        scope: str | None = None,
         role_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return at most 15 places for ``companion_v2/agenda`` schedule planning."""
         if not self._is_enabled_fn():
             return []
         req = dict(request) if isinstance(request, Mapping) else {}
-        _, extracted_role_id = self._extract_scope_and_role(request, role_id=role_id)
-        eff_role_id = self._resolve_read_role_id(extracted_role_id)
+        scope_kind, extracted_role_id = self._extract_scope_and_role(
+            request, scope=scope, role_id=role_id
+        )
+        is_group = scope_kind == "group"
+        eff_role_id = self._resolve_read_role_id(extracted_role_id, is_group=is_group)
         raw_limit = req.get("limit") if req else getattr(request, "limit", None)
-        limit = max(1, min(15, int(raw_limit or 15)))
-        _, world, _, _ = self.service.resolve_active_context(role_id=eff_role_id)
-        places = self.service.storage.list_places(world.world_id)
+        try:
+            parsed_limit = int(raw_limit) if raw_limit not in (None, "", False) else 15
+        except (TypeError, ValueError):
+            parsed_limit = 15
+        if parsed_limit <= 0:
+            parsed_limit = 15
+        limit = max(1, min(15, parsed_limit))
+        _, world, _, _ = self.service.resolve_active_context(
+            role_id=eff_role_id,
+            skip_host_reentry=is_group,
+        )
+        vis_fn = getattr(self.service, "_visible_places", None)
+        places = (
+            vis_fn(world.world_id, is_group=is_group)
+            if callable(vis_fn)
+            else self.service.storage.list_places(world.world_id)
+        )
+        if is_group:
+            places = [
+                p for p in places if str(getattr(p, "kind", "") or "").strip().lower() != "wishlist"
+            ]
         return [
             {
                 "place_id": p.place_id,
@@ -1121,69 +1247,85 @@ class LocationContextMixin:
     # --------------------------------------- Callback (D): Scene Visual Brief
     def get_scene_visual_brief(
         self,
-        request: Mapping[str, Any] | None = None,
+        request: Any = None,
         *,
         scope: str | None = None,
         role_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Return ``companion.world-visual-brief.v1`` with ``brief`` strictly <= 80 chars (suppressed for image.edit/cosplay)."""
         if not self._is_enabled_fn():
             return None
         if self._should_suppress_visual_brief(request):
             return None
-        scope_kind, extracted_role_id = self._extract_scope_and_role(
-            request, scope=scope, role_id=role_id
-        )
+        extra: dict[str, Any] = {}
+        if scope is not None:
+            extra["scope"] = scope
+        if role_id is not None:
+            extra["role_id"] = role_id
+        if user_id is not None:
+            extra["user_id"] = user_id
+        scope_info = inspect_cep_request_scope(request, extra=extra or None)
+        scope_kind = scope_info["scope_kind"]
         is_group = scope_kind == "group"
-        eff_role_id = self._resolve_read_role_id(extracted_role_id)
-        _, world, presence, place = self.service.resolve_active_context(role_id=eff_role_id)
-        if is_group:
-            presence, place, _ = self.service._sanitize_group_context(world, presence, place)
-        snap = self.service._build_snapshot_sync(
-            world=world, presence=presence, place=place, scope_kind=scope_kind
-        )
-        w_code = str(snap.weather.get("code") or "clear")
-        w_cond = str(snap.weather.get("condition") or "晴朗")
-        indoor_space = (
-            None
-            if is_group
-            else (
-                self.service.storage.get_indoor_space(place.indoor_space_id)
-                if place.indoor_space_id
-                else None
+        eff_role_id = self._resolve_read_role_id(scope_info["role_id"] or None, is_group=is_group)
+        eff_user_id = "" if is_group else str(scope_info["user_id"] or "").strip()
+        with self._location_scope_context(
+            is_group=is_group,
+            eff_role_id=eff_role_id,
+            user_id=eff_user_id or None,
+        ):
+            _, world, presence, place = self.service.resolve_active_context(
+                role_id=eff_role_id,
+                skip_host_reentry=is_group,
             )
-        )
-        active_room = (
-            None
-            if is_group
-            else (
-                indoor_space.find_room(snap.room_id)
-                if indoor_space is not None and snap.room_id
-                else (indoor_space.rooms[0] if indoor_space is not None and indoor_space.rooms else None)
+            if is_group:
+                presence, place, _ = self.service._sanitize_group_context(world, presence, place)
+            snap = self.service._build_snapshot_sync(
+                world=world, presence=presence, place=place, scope_kind=scope_kind
             )
-        )
-        brief = build_scene_visual_brief_text(
-            snap=snap,
-            place=place,
-            indoor_space=indoor_space,
-            active_room=active_room,
-            max_chars=80,
-        ) or _truncate_chars(f"{snap.city}{snap.place_name}，{w_cond}", 80)
+            w_code = str(snap.weather.get("code") or "clear")
+            w_cond = str(snap.weather.get("condition") or "晴朗")
+            indoor_space = (
+                None
+                if is_group
+                else (
+                    self.service.storage.get_indoor_space(place.indoor_space_id)
+                    if place.indoor_space_id
+                    else None
+                )
+            )
+            active_room = (
+                None
+                if is_group
+                else (
+                    indoor_space.find_room(snap.room_id)
+                    if indoor_space is not None and snap.room_id
+                    else (indoor_space.rooms[0] if indoor_space is not None and indoor_space.rooms else None)
+                )
+            )
+            brief = build_scene_visual_brief_text(
+                snap=snap,
+                place=place,
+                indoor_space=indoor_space,
+                active_room=active_room,
+                max_chars=80,
+            ) or _truncate_chars(f"{snap.city}{snap.place_name}，{w_cond}", 80)
 
-        lighting_tags = [snap.solar_phase, w_code, snap.indoor_or_outdoor]
-        if snap.city:
-            lighting_tags.append(snap.city)
-        if indoor_space is not None and getattr(indoor_space, "house_style", ""):
-            lighting_tags.append(str(indoor_space.house_style))
+            lighting_tags = [snap.solar_phase, w_code, snap.indoor_or_outdoor]
+            if snap.city:
+                lighting_tags.append(snap.city)
+            if indoor_space is not None and getattr(indoor_space, "house_style", ""):
+                lighting_tags.append(str(indoor_space.house_style))
 
-        return {
-            "schema": VISUAL_BRIEF_SCHEMA,
-            "place_id": snap.place_id,
-            "place_name": snap.place_name,
-            "indoor_or_outdoor": snap.indoor_or_outdoor,
-            "solar_phase": snap.solar_phase,
-            "weather_code": w_code,
-            "brief": brief,
-            "summary": brief,
-            "lighting_tags": lighting_tags,
-        }
+            return {
+                "schema": VISUAL_BRIEF_SCHEMA,
+                "place_id": snap.place_id,
+                "place_name": snap.place_name,
+                "indoor_or_outdoor": snap.indoor_or_outdoor,
+                "solar_phase": snap.solar_phase,
+                "weather_code": w_code,
+                "brief": brief,
+                "summary": brief,
+                "lighting_tags": lighting_tags,
+            }

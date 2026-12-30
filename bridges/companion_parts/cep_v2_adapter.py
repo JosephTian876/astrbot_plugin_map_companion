@@ -37,64 +37,105 @@ from .helpers import (
 class CepV2AdapterMixin:
     """CEP v1/v2 microkernel registration, event handlers, permission hot-heal, and state push."""
 
+    _PAYLOAD_ALIAS_KEYS: tuple[str, ...] = ("request", "payload", "context", "event")
+
+    @staticmethod
+    def _filter_bound_kwargs(
+        target_sig: PeerCallable,
+        raw_kw: Mapping[str, Any],
+        pos_count: int,
+    ) -> dict[str, Any]:
+        filtered = target_sig.filter_kwargs(raw_kw)
+        if pos_count > 0 and target_sig.positional_names:
+            for bound_pos in target_sig.positional_names[:pos_count]:
+                filtered.pop(bound_pos, None)
+        return filtered
+
+    @classmethod
+    def _extract_aliased_payload(
+        cls,
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any],
+    ) -> Any:
+        if args:
+            return args[0]
+        for key in cls._PAYLOAD_ALIAS_KEYS:
+            if key in kwargs and kwargs[key] is not None:
+                return kwargs[key]
+        return None
+
+    @classmethod
+    def _invoke_guarded_callable(
+        cls,
+        fn: Callable[..., Any],
+        target_sig: PeerCallable,
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any],
+        *,
+        aliased_payload: Any = None,
+    ) -> Any:
+        if args:
+            return fn(*args, **cls._filter_bound_kwargs(target_sig, kwargs, len(args)))
+        if aliased_payload is not None and target_sig.positional_names:
+            first_param = target_sig.positional_names[0]
+            if first_param not in kwargs or kwargs[first_param] is None:
+                return fn(aliased_payload, **cls._filter_bound_kwargs(target_sig, kwargs, 1))
+        return fn(**cls._filter_bound_kwargs(target_sig, kwargs, 0))
+
     def _guard_listener(self, api: Any, fn: Callable[..., Any], capability: str) -> Callable[..., Any]:
         """An old subscription cannot become active again just because a new host is live."""
         generation = self._host_generation
         target_sig = PeerCallable.from_callable(getattr(fn, "__name__", "listener"), fn)
 
-        def _filter_kw(raw_kw: Mapping[str, Any], pos_count: int) -> dict[str, Any]:
-            filtered = target_sig.filter_kwargs(raw_kw)
-            if pos_count > 0 and target_sig.positional_names:
-                for bound_pos in target_sig.positional_names[:pos_count]:
-                    filtered.pop(bound_pos, None)
-            return filtered
-
         @functools.wraps(fn)
         def guarded(*args: Any, **kwargs: Any) -> Any:
             if generation != self._host_generation or self._host_api is not api or not self.is_connected:
                 return None
+
+            request = self._extract_aliased_payload(args, kwargs)
+            scope_info = inspect_cep_request_scope(request, extra=kwargs)
+            is_scoped_read = fn in (
+                self._get_cep_context,
+                self._get_cep_visual_brief,
+                self._get_cep_globe_telemetry,
+            )
+
+            def _invoke_scoped(
+                *,
+                bound_scope: str | None = None,
+                bound_role: str | None = None,
+                bound_user: str | None = None,
+            ) -> Any:
+                safe_kw: dict[str, Any] = {}
+                if bound_scope is not None:
+                    safe_kw["scope"] = bound_scope
+                elif kwargs.get("scope") is not None:
+                    safe_kw["scope"] = kwargs["scope"]
+                if bound_role is not None:
+                    safe_kw["role_id"] = bound_role
+                elif kwargs.get("role_id") is not None:
+                    safe_kw["role_id"] = kwargs["role_id"]
+                if bound_scope != "group":
+                    if bound_user is not None:
+                        safe_kw["user_id"] = bound_user
+                    elif kwargs.get("user_id") is not None:
+                        safe_kw["user_id"] = kwargs["user_id"]
+                if args:
+                    return fn(args[0], **self._filter_bound_kwargs(target_sig, safe_kw, 1))
+                if request is not None:
+                    return fn(request, **self._filter_bound_kwargs(target_sig, safe_kw, 1))
+                return fn(**self._filter_bound_kwargs(target_sig, safe_kw, 0))
+
+            # Unified non-private fail-closed boundary shared by both CEP v1 and CEP v2 hosts.
+            if scope_info["is_non_private"]:
+                if is_scoped_read:
+                    return _invoke_scoped(
+                        bound_scope="group",
+                        bound_role=scope_info["role_id"] or None,
+                    )
+                return None
+
             if isinstance(api, ExtensionWindow):
-                request = args[0] if args else kwargs.get("request") or kwargs.get("payload") or kwargs.get("context")
-                scope_info = inspect_cep_request_scope(request, extra=kwargs)
-
-                def _invoke_scoped(
-                    *,
-                    bound_scope: str | None = None,
-                    bound_role: str | None = None,
-                    bound_user: str | None = None,
-                ) -> Any:
-                    safe_kw: dict[str, Any] = {}
-                    if bound_scope is not None:
-                        safe_kw["scope"] = bound_scope
-                    elif kwargs.get("scope") is not None:
-                        safe_kw["scope"] = kwargs["scope"]
-                    if bound_role is not None:
-                        safe_kw["role_id"] = bound_role
-                    elif kwargs.get("role_id") is not None:
-                        safe_kw["role_id"] = kwargs["role_id"]
-                    if bound_scope != "group":
-                        if bound_user is not None:
-                            safe_kw["user_id"] = bound_user
-                        elif kwargs.get("user_id") is not None:
-                            safe_kw["user_id"] = kwargs["user_id"]
-                    if args:
-                        return fn(args[0], **_filter_kw(safe_kw, 1))
-                    if request is not None:
-                        return fn(request, **_filter_kw(safe_kw, 1))
-                    return fn(**_filter_kw(safe_kw, 0))
-
-                if scope_info["is_non_private"]:
-                    if fn in (
-                        self._get_cep_context,
-                        self._get_cep_visual_brief,
-                        self._get_cep_globe_telemetry,
-                    ):
-                        return _invoke_scoped(
-                            bound_scope="group",
-                            bound_role=scope_info["role_id"] or None,
-                        )
-                    return None
-
                 grant = api.callback_target(request, capability)
                 if not grant and fn == self._get_cep_globe_telemetry:
                     # Read-only Cottage 3D Voxel Globe telemetry (page_api.py) invokes
@@ -111,17 +152,26 @@ class CepV2AdapterMixin:
                     return None
                 if fn == self._get_cep_context and self._state_current(grant):
                     return None
-                if fn in (
-                    self._get_cep_context,
-                    self._get_cep_visual_brief,
-                    self._get_cep_globe_telemetry,
-                ):
+                if is_scoped_read:
                     return _invoke_scoped(
                         bound_scope="private",
                         bound_role=str(grant.get("map_role_id") or "") or scope_info["role_id"] or None,
                         bound_user=str(grant.get("user_id") or "") or None,
                     )
-            return fn(*args, **_filter_kw(kwargs, len(args)))
+            elif is_scoped_read:
+                return _invoke_scoped(
+                    bound_scope="private",
+                    bound_role=scope_info["role_id"] or None,
+                    bound_user=scope_info["user_id"] or None,
+                )
+
+            return self._invoke_guarded_callable(
+                fn,
+                target_sig,
+                args,
+                kwargs,
+                aliased_payload=request,
+            )
 
         return guarded
 
@@ -134,11 +184,13 @@ class CepV2AdapterMixin:
         def guarded(*args: Any, **kwargs: Any) -> Any:
             if generation != self._host_generation or self._host_api is not api or not self.is_connected:
                 return None
-            filtered = target_sig.filter_kwargs(kwargs)
-            if args and target_sig.positional_names:
-                for bound_pos in target_sig.positional_names[: len(args)]:
-                    filtered.pop(bound_pos, None)
-            return fn(*args, **filtered)
+            return self._invoke_guarded_callable(
+                fn,
+                target_sig,
+                args,
+                kwargs,
+                aliased_payload=self._extract_aliased_payload(args, kwargs),
+            )
 
         return guarded
 
@@ -998,23 +1050,37 @@ class CepV2AdapterMixin:
         else:
             eff_uid, eff_rid = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
         state_role_id = str((grant.get("map_role_id") if grant else "") or role_id or "").strip() or None
+        state_user_id = (str(eff_uid or "").strip() or None) if eff_scope == "private" else None
+        state_req: dict[str, Any] = {}
+        if state_role_id:
+            state_req["role_id"] = state_role_id
+        if state_user_id:
+            state_req["user_id"] = state_user_id
         state = self._compute_location_state(
-            {"role_id": state_role_id} if state_role_id else None,
+            state_req or None,
             scope=eff_scope,
             role_id=state_role_id,
+            user_id=state_user_id,
             prompt_max_tokens=95,
         )
         snap = state["snap"]
         place = state["place"]
         world = state["world"]
-        if expected_scene and expected_scene != (
-            world.role_id,
-            world.world_id,
-            place.place_id,
-            snap.room_id or "",
-            self.service.private_owner(world.role_id),
-        ):
-            return {"ok": False, "reason": "scene_changed"}, None
+        if expected_scene:
+            with self._location_scope_context(
+                is_group=(eff_scope != "private"),
+                eff_role_id=world.role_id,
+                user_id=state_user_id,
+            ):
+                cur_owner = self.service.private_owner(world.role_id)
+            if expected_scene != (
+                world.role_id,
+                world.world_id,
+                place.place_id,
+                snap.room_id or "",
+                cur_owner,
+            ):
+                return {"ok": False, "reason": "scene_changed"}, None
         active_room = None
         if not state["is_group"] and snap.room_id and snap.status not in ("commuting", "in_transit"):
             try:

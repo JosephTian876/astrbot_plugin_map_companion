@@ -97,11 +97,12 @@ class PresenceRoutineMixin(MapServiceBase):
             })
         return released, True
 
-    def _effective_timezone_mode(self) -> str:
-        profile = self._connected_role_profile()
-        host_mode = str(profile.get("timezone_mode") or "").strip().lower()
-        if host_mode in ("follow_user", "role_city"):
-            return host_mode
+    def _effective_timezone_mode(self, *, skip_host_reentry: bool = False) -> str:
+        if not skip_host_reentry:
+            profile = self._connected_role_profile()
+            host_mode = str(profile.get("timezone_mode") or "").strip().lower()
+            if host_mode in ("follow_user", "role_city"):
+                return host_mode
         cfg_mode = str(self.config.get("role_timezone_mode") or "follow_user").strip().lower()
         return cfg_mode if cfg_mode in ("follow_user", "role_city") else "follow_user"
 
@@ -173,25 +174,33 @@ class PresenceRoutineMixin(MapServiceBase):
         place: PlaceNode,
         *,
         snapshot: Mapping[str, Any] | None = None,
+        skip_host_reentry: bool = False,
+        is_group: bool = False,
     ) -> str:
-        comp_snap = snapshot if isinstance(snapshot, Mapping) else self._get_companion_snapshot_safe()
-        profile = self._connected_role_profile()
+        no_reentry = bool(skip_host_reentry or is_group)
+        comp_snap = (
+            snapshot
+            if isinstance(snapshot, Mapping)
+            else ({} if no_reentry else self._get_companion_snapshot_safe())
+        )
+        profile = {} if no_reentry else self._connected_role_profile()
         merged_snap: dict[str, Any] = dict(comp_snap) if isinstance(comp_snap, Mapping) else {}
         if not merged_snap.get("effective_timezone") and profile.get("effective_role_timezone"):
             merged_snap["effective_timezone"] = profile["effective_role_timezone"]
         static_user_tz = str(self.config.get("user_home_timezone") or "Asia/Shanghai")
         live_user_tz = static_user_tz
-        try:
-            live_ctx = self._active_user_live_context()
-            resolver = getattr(self, "_resolve_live_user_timezone", None)
-            if callable(resolver) and isinstance(live_ctx, Mapping):
-                live_user_tz = resolver(live_ctx, static_user_tz)
-        except Exception:
-            live_user_tz = static_user_tz
+        if not no_reentry:
+            try:
+                live_ctx = self._active_user_live_context()
+                resolver = getattr(self, "_resolve_live_user_timezone", None)
+                if callable(resolver) and isinstance(live_ctx, Mapping):
+                    live_user_tz = resolver(live_ctx, static_user_tz)
+            except Exception:
+                live_user_tz = static_user_tz
         return resolve_authoritative_timezone(
             merged_snap,
             fallback_tz=str(live_user_tz or place.timezone or "Asia/Shanghai"),
-            role_timezone_mode=self._effective_timezone_mode(),
+            role_timezone_mode=self._effective_timezone_mode(skip_host_reentry=no_reentry),
             user_home_timezone=live_user_tz,
             place_timezone=str(place.timezone or ""),
         )

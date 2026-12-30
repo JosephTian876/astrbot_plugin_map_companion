@@ -12,9 +12,9 @@ from uuid import uuid4
 
 from .. import diagnostics
 try:
-    from ...core.services.role_scope import current_memory_target, current_scope
+    from ...core.services.role_scope import bind_scope, current_memory_target, current_scope
 except ImportError:
-    from core.services.role_scope import current_memory_target, current_scope
+    from core.services.role_scope import bind_scope, current_memory_target, current_scope
 from .helpers import (
     PLUGIN_ID,
     ROOM_SYNC_SCHEMA,
@@ -202,7 +202,12 @@ class LegacyCompatMixin:
 
         self._host_api = api
         if isinstance(api, ExtensionWindow):
-            self.service.attach_hooks(memory_target_fn=self._window_target)
+            self.service.attach_hooks(
+                memory_target_fn=lambda role_id="": self._window_target(
+                    role_id=role_id,
+                    user_id=current_scope()[0],
+                )
+            )
         self._explicit_host_api = host_api is not None
         self.clear_caches()
         if tier0_ok:
@@ -837,7 +842,7 @@ class LegacyCompatMixin:
     # -------------------------------------- Callback (F): Proactive Candidates
     def poll_proactive_candidates(
         self,
-        request: Mapping[str, Any] | None = None,
+        request: Any = None,
         *,
         scope: str | None = None,
         role_id: str | None = None,
@@ -866,26 +871,41 @@ class LegacyCompatMixin:
         elif isinstance(self._host_api, ExtensionWindow):
             return []
         else:
-            eff_role_id = self.resolve_map_role_id(extracted_role_id or "")
-        since = str(req.get("since") or "").strip() or None
-        limit = max(1, min(10, int(req.get("limit") or 5)))
+            eff_role_id = self._resolve_read_role_id(extracted_role_id, is_group=False)
+        raw_since = req.get("since") if req else getattr(request, "since", None)
+        since = str(raw_since or "").strip() or None
+        raw_limit = req.get("limit") if req else getattr(request, "limit", None)
+        try:
+            parsed_limit = int(raw_limit) if raw_limit not in (None, "", False) else 5
+        except (TypeError, ValueError):
+            parsed_limit = 5
+        if parsed_limit <= 0:
+            parsed_limit = 5
+        limit = max(1, min(10, parsed_limit))
         # Read first without pre-consuming; only mark consumed after verifying the live grant is still valid!
-        candidates = self.service.storage.poll_proactive_candidates(
-            eff_role_id,
-            since=since,
-            limit=limit,
-            mark_consumed=False,
-        )
-        if grant and not api.current(grant):
-            return []
-        eligible = [item for item in candidates if item.expires_at or not grant]
-        should_consume = req.get("mark_consumed") is True or (grant is not None and req.get("mark_consumed") is not False and req.get("confirm_consume") is True)
-        if should_consume and eligible:
-            if not grant or api.current(grant):
-                self.service.storage.mark_proactive_candidates_consumed(
-                    [item.candidate_id for item in eligible],
-                    role_id=eff_role_id,
-                )
+        with self._location_scope_context(
+            is_group=False,
+            eff_role_id=eff_role_id,
+            user_id=str(grant["user_id"]) if grant else None,
+        ):
+            candidates = self.service.storage.poll_proactive_candidates(
+                eff_role_id,
+                since=since,
+                limit=limit,
+                mark_consumed=False,
+            )
+            if grant and not api.current(grant):
+                return []
+            eligible = [item for item in candidates if item.expires_at or not grant]
+            raw_mark = req.get("mark_consumed") if req else getattr(request, "mark_consumed", None)
+            raw_confirm = req.get("confirm_consume") if req else getattr(request, "confirm_consume", None)
+            should_consume = raw_mark is True or (grant is not None and raw_mark is not False and raw_confirm is True)
+            if should_consume and eligible:
+                if not grant or api.current(grant):
+                    self.service.storage.mark_proactive_candidates_consumed(
+                        [item.candidate_id for item in eligible],
+                        role_id=eff_role_id,
+                    )
         return [
             {
                 **item.to_dict(),
@@ -1010,7 +1030,8 @@ class LegacyCompatMixin:
         if not grant:
             return {"accepted": False, "reason": "authorization_changed"}
         rid = self.resolve_map_role_id(grant["map_role_id"])
-        binding = self.service.client_scope(rid)
+        with bind_scope(user_id=grant["user_id"], role_key=self.service.scope_role_key(rid)):
+            binding = self.service.client_scope(rid)
         if not binding or not api.current(grant):
             return {"accepted": False, "reason": "authorization_changed"}
         return self.service.update_user_device_context(

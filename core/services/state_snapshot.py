@@ -880,7 +880,11 @@ class StateSnapshotMixin(MapServiceBase):
                 else (self._get_companion_snapshot_safe(role_id=rid) or {})
             )
         )
-        eff_tz = self._resolve_role_display_timezone(place, snapshot=comp_snap)
+        eff_tz = self._resolve_role_display_timezone(
+            place,
+            snapshot=comp_snap,
+            is_group=is_group,
+        )
         sync_mode = self._effective_weather_sync_mode()
         mode_labels = {
             "auto_match": "智能同城同步（同城/25km 内自动与陪伴小屋一致）",
@@ -1183,7 +1187,12 @@ class StateSnapshotMixin(MapServiceBase):
                 else ({} if skip_host_reentry else self._get_companion_snapshot_safe(role_id=world.role_id))
             )
         )
-        eff_tz = self._resolve_role_display_timezone(place, snapshot=comp_snap)
+        eff_tz = self._resolve_role_display_timezone(
+            place,
+            snapshot=comp_snap,
+            skip_host_reentry=skip_host_reentry,
+            is_group=is_group,
+        )
         eff_now_ts = now_utc.timestamp() if isinstance(now_utc, datetime) else None
         sleep_state = self._resolve_sleep_state(
             world.role_id, snapshot=comp_snap, now_ts=eff_now_ts, observe_only=True,
@@ -1280,7 +1289,7 @@ class StateSnapshotMixin(MapServiceBase):
             user_live_context=live_ctx,
             user_weather=u_weather,
             scope_kind=scope_kind,
-            role_timezone_mode=self._effective_timezone_mode(),
+            role_timezone_mode=self._effective_timezone_mode(skip_host_reentry=(skip_host_reentry or is_group)),
             fallback_user_timezone=eff_user_tz,
             queued_next_place_name=queued_name,
             undiscovered_place_count=undiscovered_count,

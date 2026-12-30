@@ -1274,6 +1274,7 @@ class MapCompanionService(
         world_id: str | None = None,
         *,
         auto_advance_commute: bool = True,
+        skip_host_reentry: bool = False,
     ) -> tuple[str, World, PresenceState, PlaceNode]:
         """Resolve ``(role_id, world, presence, current_place)`` safely with zero None crashes."""
         if not role_id:
@@ -1296,7 +1297,11 @@ class MapCompanionService(
         preview = bool(world_id and (presence is None or presence.world_id != world.world_id))
 
         # Dynamically reflect the connected companion's real name on the primary role's placeholder world
-        if is_primary and (not world.role_name or world.role_name == DEFAULT_ROLE_NAME):
+        if (
+            not skip_host_reentry
+            and is_primary
+            and (not world.role_name or world.role_name == DEFAULT_ROLE_NAME)
+        ):
             profile = self._connected_role_profile()
             if profile["connected"] and profile["role_name"]:
                 world = replace(world, role_name=profile["role_name"])
