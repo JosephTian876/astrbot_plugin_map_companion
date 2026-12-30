@@ -12,6 +12,7 @@ import { store } from "./js/state-store.js";
 import { apiClient } from "./js/api-client.js";
 import { probeWebGLSupportCached } from "./js/webgl-probe.js";
 import { createImeGuard } from "./js/ime-guard.js";
+import { confirmDiscardUnsavedSettings } from "./js/settings-persistence.js";
 
 const STYLE_ELEMENT_ID = "mc-offline-packs-style";
 const POLL_INTERVAL_MS = 1600;
@@ -481,6 +482,7 @@ export class OfflinePacksUiController {
   }
 
   async previewOfflineGlobe() {
+    if (!(await confirmDiscardUnsavedSettings(this.app, "预览离线地球"))) return false;
     this.app?.switchView?.("map");
     if (this.app?.isTextRenderTier?.()) await this.app.switchRenderTier("flat");
     const engine = this.app?.mapEngine;
@@ -942,6 +944,7 @@ export class OfflinePacksUiController {
 
     listEl.querySelectorAll("[data-fly-pack-lat]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (!(await confirmDiscardUnsavedSettings(this.app, "查看离线地图包"))) return;
         const lat = Number(btn.getAttribute("data-fly-pack-lat"));
         const lng = Number(btn.getAttribute("data-fly-pack-lng"));
         const z = Number(btn.getAttribute("data-fly-pack-z")) || 13;

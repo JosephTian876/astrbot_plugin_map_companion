@@ -1853,12 +1853,13 @@
   color: var(--mc-text);
   font-size: var(--mc-text-base);
   line-height: 1.6;
+  overflow: hidden;
   overflow-wrap: anywhere;
   overscroll-behavior: contain;
 }
 .mc-review[open] { display: flex; flex-direction: column; }
-.mc-review::backdrop { background: rgba(16, 15, 13, .62); }
-.mc-review-content { padding: var(--mc-pad); overflow-y: auto; overscroll-behavior: contain; }
+.mc-review::backdrop { background: rgba(16, 15, 13, .62); touch-action: none; overscroll-behavior: none; }
+.mc-review-content { flex: 1 1 auto; min-height: 0; padding: var(--mc-pad); overflow-y: auto; overscroll-behavior: contain; }
 .mc-review h2 {
   color: var(--mc-text-strong);
   font: 600 var(--mc-text-xl)/1.4 var(--mc-heading-font);
@@ -1888,6 +1889,7 @@
 .mc-review input[type=checkbox] { flex: 0 0 auto; width: 18px; height: 18px; accent-color: var(--mc-accent-solid); }
 .mc-review pre { white-space: pre-wrap; font-size: var(--mc-text-sm); overflow-wrap: anywhere; }
 .mc-review-actions {
+  flex-shrink: 0;
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
@@ -1897,7 +1899,13 @@
 }
 .mc-review-actions .mc-btn { min-height: 44px; white-space: normal; }
 @media (max-height: 420px) {
-  .mc-review[open] { display: block; }
+  .mc-review { max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
+  .mc-review[open] { display: flex; flex-direction: column; }
+  .mc-review-content { flex: 1 1 auto; min-height: 0; padding: 12px 14px; overflow-y: auto; overscroll-behavior: contain; }
+  .mc-review-actions { flex-shrink: 0; padding: 8px 12px; gap: 8px; }
+}
+@media (max-width: 860px), (hover: none), (pointer: coarse) {
+  .mc-review { max-height: min(92dvh, calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom))); }
 }
 
 @media (max-width: 480px) {

@@ -7,7 +7,7 @@
  */
 
 import { apiClient } from "./api-client.js";
-import { bindSettingsForm } from "./settings-persistence.js";
+import { bindSettingsForm, confirmDiscardUnsavedSettings } from "./settings-persistence.js";
 import { renderWeatherSyncCard } from "./settings-form-renderer.js";
 import { openCottageAuthAction } from "./linkage-diagnostics.js";
 import { writeAvatar, receiveAvatarMode } from "./avatar-requests.js";
@@ -372,7 +372,8 @@ export function bindSettingsAndMediaEvents(app) {
     await engine?.switchTier?.("tier3_cesium_google", { silent: false });
   });
 
-  document.getElementById("btn-replay-onboarding-tour")?.addEventListener("click", () => {
+  document.getElementById("btn-replay-onboarding-tour")?.addEventListener("click", async () => {
+    if (!(await confirmDiscardUnsavedSettings(app, "重播新手导览"))) return;
     ui.closeModal("modal-settings");
     app.replayOnboardingTour?.();
   });

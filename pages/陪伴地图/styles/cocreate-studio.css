@@ -153,6 +153,7 @@
 }
 
 .mc-cocreate-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -171,6 +172,7 @@
 }
 
 .mc-cocreate-tabs {
+  flex-shrink: 0;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 3px;
@@ -202,8 +204,11 @@
 }
 
 .mc-cocreate-body {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-bottom: 16px;
   padding: 8px 14px 16px;
   display: flex;
   flex-direction: column;
@@ -505,9 +510,13 @@
   .mc-tryon-copy { max-height: calc(46dvh - 20px); }
   .mc-tryon-actions { align-self: center; overflow: auto; max-height: calc(46dvh - 20px); }
 }
-@media (max-height: 620px), (max-width: 380px) {
-  .mc-cocreate-drawer { overflow-y: auto; overscroll-behavior: contain; }
-  .mc-cocreate-body { flex: none; overflow: visible; }
+@media (max-height: 620px) {
+  .mc-cocreate-drawer { overflow: hidden; }
+  .mc-cocreate-head { padding: 8px 12px; }
+  .mc-cocreate-tabs { margin: 6px 12px 4px; }
+  .mc-cocreate-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+}
+@media (max-width: 380px) {
   .mc-cocreate-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -528,6 +537,8 @@
     background: var(--mc-canvas);
     background-image: var(--mc-paper-pattern);
     background-size: var(--mc-paper-size);
+    touch-action: none;
+    overscroll-behavior: none;
   }
   .mc-cocreate-heading { font-size: var(--mc-text-sm); }
 }

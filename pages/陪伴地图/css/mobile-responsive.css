@@ -2531,6 +2531,8 @@
   inset: 0;
   z-index: var(--mc-z-modal-backdrop);
   background: rgba(10, 14, 22, 0.48);
+  touch-action: none;
+  overscroll-behavior: none;
 }
 
 :root.mc-mobile-ui #scene-custom-art-popover,
@@ -2543,7 +2545,8 @@
   z-index: var(--mc-z-modal);
   width: 100%;
   max-width: 100%;
-  max-height: min(86dvh, 720px);
+  max-height: 92vh;
+  max-height: 92dvh;
   border-radius: var(--mc-r-stage) var(--mc-r-stage) 0 0;
   border-left: none;
   border-right: none;
@@ -3063,11 +3066,11 @@
 
 :root.mc-mobile-ui .mc-scene-lightbox #btn-scene-lb-close,
 :root[data-embed="android"] .mc-scene-lightbox #btn-scene-lb-close {
-  flex: 0 0 40px;
-  width: 40px;
-  height: 40px;
-  min-width: 40px;
-  min-height: 40px;
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -3079,6 +3082,20 @@
   box-shadow: var(--mc-shadow-sm);
   font-size: var(--mc-text-md);
   line-height: 1;
+}
+
+@media (max-width: 860px), (hover: none), (pointer: coarse) {
+  #btn-scene-lb-close {
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
 }
 
 :root.mc-mobile-ui .mc-scene-lightbox .mc-scene-lb-tools,

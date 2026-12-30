@@ -2168,6 +2168,8 @@
   align-items: center;
   justify-content: center;
   padding: 16px;
+  touch-action: none;
+  overscroll-behavior: none;
   transition: opacity 180ms var(--mc-ease), visibility 0s linear 180ms;
 }
 
@@ -2194,6 +2196,14 @@
   opacity: 0;
   transform: scale(0.97);
   transition: transform 180ms var(--mc-ease), opacity 180ms var(--mc-ease);
+}
+
+@media (max-width: 860px), (hover: none), (pointer: coarse) {
+  .mc-modal,
+  .mc-modal-card {
+    max-height: 92vh;
+    max-height: 92dvh;
+  }
 }
 
 .mc-modal-backdrop.is-open .mc-modal,

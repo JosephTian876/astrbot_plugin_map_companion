@@ -39,8 +39,87 @@ const keys = {
   "lite-mode": "lite_performance_mode",
 };
 
-const field = id => document.getElementById("settings-" + id);
-const mark = message => { field("write-status").textContent = message; };
+const field = id => (typeof document !== "undefined" && typeof document.getElementById === "function"
+  ? document.getElementById("settings-" + id)
+  : null);
+const mark = message => {
+  const el = field("write-status");
+  if (el) el.textContent = message;
+};
+
+export function hasUnsavedSettingsChanges(app) {
+  const session = app?.settingsSession;
+  if (!session || session.readOnly) return false;
+  if (session.changed?.size > 0) return true;
+  const keyEl = field("custom-image-key");
+  if (keyEl && normalizeSecretInput(keyEl.value)) return true;
+  const proxyEl = field("proxy-url");
+  if (proxyEl && String(proxyEl.value || "").trim()) return true;
+  if (field("clear-custom-image-key")?.checked) return true;
+  if (field("clear-proxy")?.checked) return true;
+  return false;
+}
+
+export async function confirmDiscardUnsavedSettings(app, actionLabel = "离开设置") {
+  if (!hasUnsavedSettingsChanges(app)) return true;
+  const label = String(actionLabel || "离开设置").trim();
+  const message = `当前设置中有尚未保存的更改（含未保存密钥）。继续「${label}」将关闭设置弹窗并放弃这些修改，是否确认继续？`;
+  if (typeof app?.confirmDiscardSettings === "function") {
+    return Boolean(await app.confirmDiscardSettings({ actionLabel: label, message }));
+  }
+  if (
+    typeof document !== "undefined" &&
+    typeof document.createElement === "function" &&
+    document.body &&
+    typeof document.body.appendChild === "function"
+  ) {
+    const dialog = document.createElement("dialog");
+    if (typeof dialog?.showModal === "function") {
+      dialog.className = "mc-review";
+      dialog.setAttribute("aria-label", "放弃未保存的设置更改");
+      dialog.innerHTML = `
+        <div class="mc-review-content">
+          <h2>有未保存的设置更改</h2>
+          <p></p>
+        </div>
+        <div class="mc-review-actions">
+          <button type="button" class="mc-btn" data-unsaved-cancel autofocus>留下继续编辑</button>
+          <button type="button" class="mc-btn mc-btn-primary" data-unsaved-confirm>放弃修改并继续</button>
+        </div>`;
+      dialog.querySelector("p").textContent = message;
+      return await new Promise((resolve) => {
+        let settled = false;
+        const finish = (confirmed) => {
+          if (settled) return;
+          settled = true;
+          resolve(Boolean(confirmed));
+        };
+        const cancelBtn = dialog.querySelector("[data-unsaved-cancel]");
+        const confirmBtn = dialog.querySelector("[data-unsaved-confirm]");
+        cancelBtn.onclick = () => {
+          finish(false);
+          dialog.close("cancel");
+        };
+        confirmBtn.onclick = () => {
+          finish(true);
+          dialog.close("confirm");
+        };
+        dialog.addEventListener("cancel", () => finish(false), { once: true });
+        dialog.addEventListener("close", () => {
+          finish(false);
+          dialog.remove();
+        }, { once: true });
+        dialog.addEventListener("keydown", (ev) => ev.stopPropagation());
+        document.body.appendChild(dialog);
+        dialog.showModal();
+      });
+    }
+  }
+  if (typeof globalThis.confirm === "function") {
+    return Boolean(globalThis.confirm(message));
+  }
+  return false;
+}
 
 function valueOf(input) {
   if (input.type === "checkbox") return input.checked;
