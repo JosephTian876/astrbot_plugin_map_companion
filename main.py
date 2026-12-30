@@ -288,14 +288,31 @@ class MapCompanionExtensionAPI:
     def memory_bridge(self) -> MemoryBridge:
         return self.plugin.memory_bridge
 
-    def get_live_location(self, request: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
-        return self.plugin.companion_bridge.get_live_location(request)
+    def get_live_location(
+        self,
+        request: Mapping[str, Any] | None = None,
+        *,
+        scope: str | None = None,
+        role_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        return self.plugin.companion_bridge.get_live_location(request, scope=scope, role_id=role_id)
 
-    def get_planning_places(self, request: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
-        return self.plugin.companion_bridge.get_planning_places(request)
+    def get_planning_places(
+        self,
+        request: Mapping[str, Any] | None = None,
+        *,
+        role_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.plugin.companion_bridge.get_planning_places(request, role_id=role_id)
 
-    def get_scene_visual_brief(self, request: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
-        return self.plugin.companion_bridge.get_scene_visual_brief(request)
+    def get_scene_visual_brief(
+        self,
+        request: Mapping[str, Any] | None = None,
+        *,
+        scope: str | None = None,
+        role_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        return self.plugin.companion_bridge.get_scene_visual_brief(request, scope=scope, role_id=role_id)
 
     def register_scene_chat_handler(self, handler: Any) -> None:
         """Allow legacy hosts to register a scene-chat handler (refused when CEP v1 whisper router is active)."""

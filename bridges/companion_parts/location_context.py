@@ -105,17 +105,39 @@ class LocationContextMixin:
                 line = f"{line}（{'，'.join(priv_bits)}）"
         return _truncate_chars(line, 110)
 
+    def _resolve_read_role_id(self, role_id: str | None) -> str | None:
+        """Resolve an optional role_id for read-only location callbacks without creating phantom worlds."""
+        req = str(role_id or "").strip()
+        if not req:
+            return None
+        mapped = self.resolve_map_role_id(req)
+        primary = self.service._primary_role_id()
+        if mapped == primary:
+            return mapped
+        storage = getattr(self.service, "storage", None)
+        list_worlds = getattr(storage, "list_worlds", None)
+        if callable(list_worlds) and list_worlds(mapped):
+            return mapped
+        get_presence = getattr(storage, "get_presence", None)
+        if callable(get_presence) and get_presence(mapped) is not None:
+            return mapped
+        return primary
+
     def _compute_location_state(
         self,
         request: Any = None,
         *,
         scope: str | None = None,
+        role_id: str | None = None,
         prompt_max_tokens: int = 120,
     ) -> dict[str, Any]:
-        scope_kind, role_id = self._extract_scope_and_role(request, scope=scope)
+        scope_kind, extracted_role_id = self._extract_scope_and_role(
+            request, scope=scope, role_id=role_id
+        )
         is_group = scope_kind == "group"
+        eff_role_id = self._resolve_read_role_id(extracted_role_id)
 
-        _, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        _, world, presence, place = self.service.resolve_active_context(role_id=eff_role_id)
         if is_group:
             presence, place, _ = self.service._sanitize_group_context(world, presence, place)
         snap = self.service._build_snapshot_sync(
@@ -378,11 +400,14 @@ class LocationContextMixin:
         request: Any = None,
         *,
         scope: str | None = None,
+        role_id: str | None = None,
     ) -> dict[str, Any] | None:
         """TOP 2: Compact CEP v1 Resonance ContextProvider (strictly <= 95 tokens, KV-Cache safe, strict group privacy)."""
         if not self._is_enabled_fn():
             return None
-        state = self._compute_location_state(request, scope=scope, prompt_max_tokens=68)
+        state = self._compute_location_state(
+            request, scope=scope, role_id=role_id, prompt_max_tokens=68
+        )
         is_group = bool(state.get("is_group", False))
         snap = state["snap"]
         world = state["world"]
@@ -515,7 +540,8 @@ class LocationContextMixin:
                     skip_host_reentry=skip_host_reentry,
                 )
         is_group = scope_kind == "group"
-        rid, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        eff_role_id = self._resolve_read_role_id(role_id)
+        rid, world, presence, place = self.service.resolve_active_context(role_id=eff_role_id)
         snap = self.service._build_snapshot_sync(
             world=world,
             presence=presence,
@@ -971,13 +997,14 @@ class LocationContextMixin:
         request: Any = None,
         *,
         scope: str | None = None,
+        role_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Compact CEP v1/v2 ``get_visual_brief`` callback (strictly skipped for image.edit & cosplay)."""
         if not self._is_enabled_fn():
             return None
         if self._should_suppress_visual_brief(request):
             return None
-        res = self.get_scene_visual_brief(request, scope=scope)
+        res = self.get_scene_visual_brief(request, scope=scope, role_id=role_id)
         if not isinstance(res, Mapping):
             return None
         brief = _truncate_chars(str(res.get("brief") or res.get("summary") or "").strip(), 80)
@@ -994,11 +1021,14 @@ class LocationContextMixin:
         request: Mapping[str, Any] | None = None,
         *,
         scope: str | None = None,
+        role_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Return ``companion.world-location.v1`` Single-Source-of-Truth location snapshot."""
         if not self._is_enabled_fn():
             return None
-        state = self._compute_location_state(request, scope=scope, prompt_max_tokens=120)
+        state = self._compute_location_state(
+            request, scope=scope, role_id=role_id, prompt_max_tokens=120
+        )
         is_group = state["is_group"]
         world = state["world"]
         snap = state["snap"]
@@ -1060,14 +1090,21 @@ class LocationContextMixin:
         return payload
 
     # ------------------------------------------ Callback (B): Planning Places
-    def get_planning_places(self, request: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    def get_planning_places(
+        self,
+        request: Mapping[str, Any] | None = None,
+        *,
+        role_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Return at most 15 places for ``companion_v2/agenda`` schedule planning."""
         if not self._is_enabled_fn():
             return []
-        req = dict(request or {})
-        role_id = str(req.get("role_id") or "") or None
-        limit = max(1, min(15, int(req.get("limit") or 15)))
-        _, world, _, _ = self.service.resolve_active_context(role_id=role_id)
+        req = dict(request) if isinstance(request, Mapping) else {}
+        _, extracted_role_id = self._extract_scope_and_role(request, role_id=role_id)
+        eff_role_id = self._resolve_read_role_id(extracted_role_id)
+        raw_limit = req.get("limit") if req else getattr(request, "limit", None)
+        limit = max(1, min(15, int(raw_limit or 15)))
+        _, world, _, _ = self.service.resolve_active_context(role_id=eff_role_id)
         places = self.service.storage.list_places(world.world_id)
         return [
             {
@@ -1087,15 +1124,19 @@ class LocationContextMixin:
         request: Mapping[str, Any] | None = None,
         *,
         scope: str | None = None,
+        role_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Return ``companion.world-visual-brief.v1`` with ``brief`` strictly <= 80 chars (suppressed for image.edit/cosplay)."""
         if not self._is_enabled_fn():
             return None
         if self._should_suppress_visual_brief(request):
             return None
-        scope_kind, role_id = self._extract_scope_and_role(request, scope=scope)
+        scope_kind, extracted_role_id = self._extract_scope_and_role(
+            request, scope=scope, role_id=role_id
+        )
         is_group = scope_kind == "group"
-        _, world, presence, place = self.service.resolve_active_context(role_id=role_id)
+        eff_role_id = self._resolve_read_role_id(extracted_role_id)
+        _, world, presence, place = self.service.resolve_active_context(role_id=eff_role_id)
         if is_group:
             presence, place, _ = self.service._sanitize_group_context(world, presence, place)
         snap = self.service._build_snapshot_sync(

@@ -835,12 +835,21 @@ class LegacyCompatMixin:
         return self._commit_calendar(ev, role_id=role_id)
 
     # -------------------------------------- Callback (F): Proactive Candidates
-    def poll_proactive_candidates(self, request: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    def poll_proactive_candidates(
+        self,
+        request: Mapping[str, Any] | None = None,
+        *,
+        scope: str | None = None,
+        role_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Poll high-resonance ``map.journey`` candidates for host proactive pool."""
         if not self._is_enabled_fn():
             return []
         req = dict(request) if isinstance(request, Mapping) else {}
-        if req.get("scope", "private") != "private" or req.get("scope_kind", "private") != "private":
+        scope_kind, extracted_role_id = self._extract_scope_and_role(
+            request, scope=scope, role_id=role_id
+        )
+        if scope_kind != "private":
             return []
         api = self._available_api()
         grant = None
@@ -849,7 +858,7 @@ class LegacyCompatMixin:
             if not grant:
                 return []
             primary = api.target()
-            role_id = (
+            eff_role_id = (
                 primary["map_role_id"]
                 if primary.get("window_id") == grant["window_id"]
                 else self.resolve_map_role_id(grant["role_id"])
@@ -857,12 +866,12 @@ class LegacyCompatMixin:
         elif isinstance(self._host_api, ExtensionWindow):
             return []
         else:
-            role_id = self.service.resolve_canonical_role_id(str(req.get("role_id") or "") or None)
+            eff_role_id = self.resolve_map_role_id(extracted_role_id or "")
         since = str(req.get("since") or "").strip() or None
         limit = max(1, min(10, int(req.get("limit") or 5)))
         # Read first without pre-consuming; only mark consumed after verifying the live grant is still valid!
         candidates = self.service.storage.poll_proactive_candidates(
-            role_id,
+            eff_role_id,
             since=since,
             limit=limit,
             mark_consumed=False,
@@ -875,7 +884,7 @@ class LegacyCompatMixin:
             if not grant or api.current(grant):
                 self.service.storage.mark_proactive_candidates_consumed(
                     [item.candidate_id for item in eligible],
-                    role_id=role_id,
+                    role_id=eff_role_id,
                 )
         return [
             {
@@ -883,7 +892,7 @@ class LegacyCompatMixin:
                 "signal_id": item.candidate_id,
                 "idempotency_key": f"map_proactive:{item.candidate_id}",
                 "summary": " · ".join(v for v in (item.title, item.detail) if v)[:500],
-                "role_id": grant["role_id"] if grant else role_id,
+                "role_id": grant["role_id"] if grant else eff_role_id,
                 **({"window_id": grant["window_id"], "user_id": grant["user_id"]} if grant else {}),
             }
             for item in eligible

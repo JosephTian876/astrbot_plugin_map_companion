@@ -24,6 +24,7 @@ from .helpers import (
     ExtensionWindow,
     MapGatewayMount,
     MapSceneWhisperRouter,
+    PeerCallable,
     PeerCapabilities,
     _json_safe_mapping,
     _peer_result_ok,
@@ -39,6 +40,14 @@ class CepV2AdapterMixin:
     def _guard_listener(self, api: Any, fn: Callable[..., Any], capability: str) -> Callable[..., Any]:
         """An old subscription cannot become active again just because a new host is live."""
         generation = self._host_generation
+        target_sig = PeerCallable.from_callable(getattr(fn, "__name__", "listener"), fn)
+
+        def _filter_kw(raw_kw: Mapping[str, Any], pos_count: int) -> dict[str, Any]:
+            filtered = target_sig.filter_kwargs(raw_kw)
+            if pos_count > 0 and target_sig.positional_names:
+                for bound_pos in target_sig.positional_names[:pos_count]:
+                    filtered.pop(bound_pos, None)
+            return filtered
 
         @functools.wraps(fn)
         def guarded(*args: Any, **kwargs: Any) -> Any:
@@ -48,7 +57,7 @@ class CepV2AdapterMixin:
                 request = args[0] if args else kwargs.get("request") or kwargs.get("payload") or kwargs.get("context")
                 scope_info = inspect_cep_request_scope(request, extra=kwargs)
 
-                def _invoke_globe_safe(
+                def _invoke_scoped(
                     *,
                     bound_scope: str | None = None,
                     bound_role: str | None = None,
@@ -69,8 +78,10 @@ class CepV2AdapterMixin:
                         elif kwargs.get("user_id") is not None:
                             safe_kw["user_id"] = kwargs["user_id"]
                     if args:
-                        return fn(args[0], **safe_kw)
-                    return fn(**safe_kw)
+                        return fn(args[0], **_filter_kw(safe_kw, 1))
+                    if request is not None:
+                        return fn(request, **_filter_kw(safe_kw, 1))
+                    return fn(**_filter_kw(safe_kw, 0))
 
                 if scope_info["is_non_private"]:
                     if fn in (
@@ -78,14 +89,10 @@ class CepV2AdapterMixin:
                         self._get_cep_visual_brief,
                         self._get_cep_globe_telemetry,
                     ):
-                        if fn == self._get_cep_globe_telemetry:
-                            return _invoke_globe_safe(bound_scope="group")
-                        non_priv_kw: dict[str, Any] = {"scope": "group"}
-                        if scope_info["role_id"]:
-                            non_priv_kw["role_id"] = scope_info["role_id"]
-                        if args:
-                            return fn(args[0], **non_priv_kw)
-                        return fn(**non_priv_kw)
+                        return _invoke_scoped(
+                            bound_scope="group",
+                            bound_role=scope_info["role_id"] or None,
+                        )
                     return None
 
                 grant = api.callback_target(request, capability)
@@ -104,25 +111,34 @@ class CepV2AdapterMixin:
                     return None
                 if fn == self._get_cep_context and self._state_current(grant):
                     return None
-                if fn == self._get_cep_globe_telemetry:
-                    return _invoke_globe_safe(
+                if fn in (
+                    self._get_cep_context,
+                    self._get_cep_visual_brief,
+                    self._get_cep_globe_telemetry,
+                ):
+                    return _invoke_scoped(
                         bound_scope="private",
-                        bound_role=str(grant.get("map_role_id") or "") or None,
+                        bound_role=str(grant.get("map_role_id") or "") or scope_info["role_id"] or None,
                         bound_user=str(grant.get("user_id") or "") or None,
                     )
-            return fn(*args, **kwargs)
+            return fn(*args, **_filter_kw(kwargs, len(args)))
 
         return guarded
 
     def _guard_bus_signal(self, api: Any, fn: Callable[..., Any]) -> Callable[..., Any]:
         """Generation/connection guard for windowless bus signals such as ``extension.permissions_changed``."""
         generation = self._host_generation
+        target_sig = PeerCallable.from_callable(getattr(fn, "__name__", "signal"), fn)
 
         @functools.wraps(fn)
         def guarded(*args: Any, **kwargs: Any) -> Any:
             if generation != self._host_generation or self._host_api is not api or not self.is_connected:
                 return None
-            return fn(*args, **kwargs)
+            filtered = target_sig.filter_kwargs(kwargs)
+            if args and target_sig.positional_names:
+                for bound_pos in target_sig.positional_names[: len(args)]:
+                    filtered.pop(bound_pos, None)
+            return fn(*args, **filtered)
 
         return guarded
 
@@ -981,7 +997,13 @@ class CepV2AdapterMixin:
             eff_uid, eff_rid = grant["user_id"], grant["role_id"]
         else:
             eff_uid, eff_rid = self._resolve_bound_identity(api, user_id=user_id, role_id=role_id)
-        state = self._compute_location_state({"role_id": role_id} if role_id else None, scope=eff_scope, prompt_max_tokens=95)
+        state_role_id = str((grant.get("map_role_id") if grant else "") or role_id or "").strip() or None
+        state = self._compute_location_state(
+            {"role_id": state_role_id} if state_role_id else None,
+            scope=eff_scope,
+            role_id=state_role_id,
+            prompt_max_tokens=95,
+        )
         snap = state["snap"]
         place = state["place"]
         world = state["world"]
