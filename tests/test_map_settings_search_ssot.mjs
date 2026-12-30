@@ -142,7 +142,7 @@ function makeFakeElement(tag = "div", id = "") {
   return el;
 }
 
-test("PR-S3 Gate C: 100% of _conf_schema.json leaf keys (69/69) are indexed and searchable in Layer 6", () => {
+test("Settings search SSOT: 100% of _conf_schema.json leaf keys (69/69) are indexed and searchable in Layer 6", () => {
   const schemaEntries = collectSchemaLeafKeys();
   assert.equal(schemaEntries.length, 69, `Expected 69 _conf_schema.json leaf keys, got ${schemaEntries.length}`);
 
@@ -209,7 +209,7 @@ test("PR-S3 Gate C: 100% of _conf_schema.json leaf keys (69/69) are indexed and 
   assert.equal(merged[0].action.type, "open_host_config");
 });
 
-test("PR-S3 Gate C: LOCAL_REGISTRY_SCHEMA_KEYS + HOST_SCHEMA_SETTINGS_CATALOG have zero dead IDs and clean partitioning", () => {
+test("Settings search SSOT: LOCAL_REGISTRY_SCHEMA_KEYS + HOST_SCHEMA_SETTINGS_CATALOG have zero dead IDs and clean partitioning", () => {
   const html = readAllPageMarkupSync(PAGE_ROOT);
   const offlineSrc = fs.readFileSync(path.join(PAGE_ROOT, "offline-packs-ui.js"), "utf8");
   const mediaSettingsSrc = fs.readFileSync(path.join(JS_ROOT, "settings-media-controller.js"), "utf8");
@@ -238,7 +238,7 @@ test("PR-S3 Gate C: LOCAL_REGISTRY_SCHEMA_KEYS + HOST_SCHEMA_SETTINGS_CATALOG ha
   }
 });
 
-test("PR-S3 Gate D: ?config_path= deep link parses from search/hash/query and opens/expands/scrolls/pulses local setting", async () => {
+test("Settings deep link: ?config_path= parses from search/hash/query and opens/expands/scrolls/pulses local setting", async () => {
   const d1 = parseMapDeepLink({ search: "?config_path=geo_network.proxy_url" });
   assert.equal(d1.hasTarget, true);
   assert.equal(d1.configPath, "geo_network.proxy_url");
