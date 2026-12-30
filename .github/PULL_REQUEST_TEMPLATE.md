@@ -1,20 +1,17 @@
-## 变更摘要 / Summary
+感谢贡献！本仓库采用 [AGPL-3.0](https://github.com/JosephTian876/astrbot_plugin_map_companion/blob/main/LICENSE)，提交 PR 即表示同意按该协议共享你的改动。常用命令与仓库约定可参考 [AGENTS.md](https://github.com/JosephTian876/astrbot_plugin_map_companion/blob/main/AGENTS.md)。
 
-请简述本次 PR 解决的问题或新增的功能，并在下方关联对应 Issue（如 `Fixes #123`）。
+## 改动说明
 
-- Fixes #
+<!-- 简述解决了什么问题或新增了什么功能，如有相关 Issue 可写 Fixes #123。 -->
 
-## 变更类型 / Type of Change
+## 验证情况
 
-- [ ] Bug 修复（Bug fix）
-- [ ] 新功能 / 体验优化（Feature / Enhancement）
-- [ ] 安全加固或性能优化（Security / Performance）
-- [ ] 文档、配置或测试完善（Docs / Tests / Chore）
+- [ ] `git diff --check` 与 `python scripts/check_tracked_privacy.py`
+- [ ] 后端测试：`pytest -p pytest_asyncio -n auto -q`
+- [ ] 前端测试：`node --test --test-concurrency=4 tests/*.mjs`
+- [ ] 前端源码如有改动，已同步构建 `pages/陪伴地图/dist/` 并保持 `?v=` 与 `bundle-manifest.json` 一致
 
-## 自检清单 / Checklist
+## 隐私与兼容（可选）
 
-- [ ] 代码与配置 100% 面向所有 AstrBot 通用用户（无个人硬编码、无密钥或私密路径泄漏）
-- [ ] 遵守 AGPL-3.0 与第三方开源协议要求（如引入第三方数据或素材已更新 `THIRD_PARTY_NOTICES.md`）
-- [ ] 后端测试通过：`pytest -p pytest_asyncio -n auto -q`
-- [ ] 前端测试与语法校验通过：`node --test tests/*.mjs`
-- [ ] 修改 `_conf_schema.json` 时已同步检查默认值、分组兼容与中文描述易懂性
+- 是否涉及 `_conf_schema.json` / SQLite / CEP 兼容变化：
+- 确认无密钥、Token、本机路径或家庭精确坐标；如引入第三方素材/数据已同步 `THIRD_PARTY_NOTICES.md`。

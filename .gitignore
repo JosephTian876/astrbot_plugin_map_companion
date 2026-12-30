@@ -13,5 +13,11 @@ data/*
 node_modules/
 /dist/
 *.log
+*.orig
+*.bak
+.env
+.env.*
+*_SUMMARY.md
+REPORT.md
 .DS_Store
 Thumbs.db

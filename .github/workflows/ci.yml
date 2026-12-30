@@ -5,6 +5,10 @@ on:
     branches: [main, master]
   pull_request:
     branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -14,6 +18,7 @@ jobs:
   python-tests:
     name: Python Backend & Marketplace Checks (3.12)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,6 +28,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+
+      - name: Check whitespace & tracked privacy
+        run: |
+          git diff --check
+          python scripts/check_tracked_privacy.py --selftest
+          python scripts/check_tracked_privacy.py
 
       - name: Install runtime & test dependencies
         run: |
@@ -181,6 +192,7 @@ jobs:
   frontend-tests:
     name: Frontend & 3D JS Checks (Node 22)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

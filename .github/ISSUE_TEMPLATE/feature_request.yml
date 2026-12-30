@@ -1,24 +1,18 @@
-name: "✨ 功能建议 / Feature Request"
-description: 提出新世界模板、室内共创玩法、地图渲染体验或生态协同建议
+name: "✨ 功能建议"
+description: 分享新世界模板、室内共创、渲染体验或生态联动想法
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
-  - type: textarea
-    id: problem
+  - type: markdown
     attributes:
-      label: 使用场景与痛点 / Use case
-      description: 描述你希望在什么场景下使用此功能，以及它想解决什么问题
-    validations:
-      required: true
+      value: |
+        欢迎分享想法！贴截图或示例前请顺手打码个人密钥、家庭精确坐标等敏感信息。
   - type: textarea
-    id: proposal
+    id: idea
     attributes:
-      label: 期望方案 / Proposed solution
-      description: 尽量通用、适配所有 AstrBot 用户与人设，避免绑定特定角色或私密环境
-    validations:
-      required: true
+      label: 想要什么功能或改进？
+      placeholder: 聊聊使用场景和期望的效果
   - type: textarea
-    id: alternatives
+    id: notes
     attributes:
-      label: 补充说明或参考截图（可选）
-      description: 注意遵守开源许可证合规要求，勿贴受版权保护的闭源素材
+      label: 补充说明或参考截图（选填）
